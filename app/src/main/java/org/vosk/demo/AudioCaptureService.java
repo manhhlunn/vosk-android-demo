@@ -1,5 +1,8 @@
 package org.vosk.demo;
 
+import static android.hardware.display.DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY;
+import static android.hardware.display.DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC;
+
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.Notification;
@@ -7,22 +10,42 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.content.res.Resources;
+import android.graphics.Bitmap;
 import android.graphics.PixelFormat;
+import android.hardware.display.DisplayManager;
+import android.hardware.display.VirtualDisplay;
 import android.media.AudioAttributes;
 import android.media.AudioPlaybackCaptureConfiguration;
+import android.media.Image;
+import android.media.ImageReader;
+import android.media.MediaScannerConnection;
+import android.media.ToneGenerator;
 import android.media.projection.MediaProjection;
 import android.media.projection.MediaProjectionManager;
+import android.net.Uri;
+import android.os.Environment;
+import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.IBinder;
+import android.os.Looper;
+import android.provider.MediaStore;
+import android.service.autofill.ImageTransformation;
+import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.LayoutInflater;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
+import android.widget.ImageView;
 import android.widget.TextView;
 
+import androidx.annotation.NonNull;
 import androidx.core.app.NotificationCompat;
 
 import org.vosk.LibVosk;
@@ -32,7 +55,11 @@ import org.vosk.Recognizer;
 import org.vosk.android.RecognitionListener;
 import org.vosk.android.StorageService;
 
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
+import java.nio.ByteBuffer;
 import java.util.Objects;
 
 public class AudioCaptureService extends Service implements RecognitionListener {
@@ -67,6 +94,8 @@ public class AudioCaptureService extends Service implements RecognitionListener 
         createNotificationChannel();
         mediaProjectionManager = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
         firstTrans = new MyTranslateAPI(LanguageModel.current(this).code(), TranslateModel.current(this).code());
+        handlerThread.start();
+        handler=new Handler(handlerThread.getLooper());
         firstTrans.setTranslateListener(new MyTranslateAPI.TranslateListener() {
             @Override
             public void onSuccess(String translatedText) {
@@ -185,6 +214,7 @@ public class AudioCaptureService extends Service implements RecognitionListener 
     private WindowManager windowManager;
     private View mView;
     private TextView textView;
+    private ImageView imageView;
     private String prevText = "";
     WindowManager.LayoutParams params;
 
@@ -201,12 +231,16 @@ public class AudioCaptureService extends Service implements RecognitionListener 
         mView = mInflater.inflate(R.layout.overlay, null);
         View rootView = mView.findViewById(R.id.rootView);
         textView = mView.findViewById(R.id.textView);
+        imageView = mView.findViewById(R.id.imageView);
         params = new WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
                 PixelFormat.TRANSLUCENT);
+        textView.setOnClickListener(view -> {
+            captureScreen();
+        });
         rootView.setOnTouchListener(new View.OnTouchListener() {
             private int initialX;
             private int initialY;
@@ -238,6 +272,69 @@ public class AudioCaptureService extends Service implements RecognitionListener 
         windowManager.addView(mView, params);
     }
 
+    final private HandlerThread handlerThread=
+            new HandlerThread(getClass().getSimpleName(),
+                    android.os.Process.THREAD_PRIORITY_BACKGROUND);
+
+    private Handler handler;
+    private ImageReaderOnImageAvailableListener sc;
+
+    void processImage(Bitmap bitmap) {
+        try {
+            saveBitmapImage(bitmap, "test.png");
+        } catch (IOException e) {
+            throw new RuntimeException(e);
+        }
+        mVirtualDisplay.release();
+        sc.close();
+    }
+
+    private void saveBitmapImage(Bitmap bitmap, @NonNull String name) throws IOException {
+        boolean savedSuccessfully;
+        OutputStream fos;
+
+
+        ContentResolver resolver = getContentResolver();
+        ContentValues contentValues = new ContentValues();
+        contentValues.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+        contentValues.put(MediaStore.MediaColumns.MIME_TYPE, "image/png");
+        contentValues.put(MediaStore.MediaColumns.RELATIVE_PATH, "DCIM/"+"IMAGES_FOLDER_NAME");
+        Uri imageUri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, contentValues);
+        fos = resolver.openOutputStream(imageUri);
+
+
+        savedSuccessfully = bitmap.compress(Bitmap.CompressFormat.PNG, 100, fos);
+        fos.flush();
+        fos.close();
+    }
+
+    private void captureScreen() {
+        DisplayMetrics displayMetrics = getResources().getDisplayMetrics();
+        sc = new ImageReaderOnImageAvailableListener(this, displayMetrics.widthPixels, displayMetrics.heightPixels);
+        MediaProjection.Callback cb = new MediaProjection.Callback() {
+            @Override
+            public void onStop() {
+                mVirtualDisplay.release();
+            }
+        };
+        mediaProjection.registerCallback(cb, handler);
+        mVirtualDisplay = mediaProjection.createVirtualDisplay("andshooter",
+                sc.getWidth(), sc.getHeight(),
+                displayMetrics.densityDpi,
+                VIRT_DISPLAY_FLAGS, sc.getSurface(), null, handler);
+    }
+
+    static final int VIRT_DISPLAY_FLAGS=
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY |
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC;
+
+    VirtualDisplay mVirtualDisplay;
+
+    Handler getHandler() {
+        return(handler);
+    }
+
+
     private static final int SERVICE_ID = 123;
     private static final String NOTIFICATION_CHANNEL_ID = "AudioCapture channel";
     public static final String ACTION_START = "AudioCaptureService:Start";
@@ -246,23 +343,23 @@ public class AudioCaptureService extends Service implements RecognitionListener 
 
     @Override
     public void onPartialResult(String hypothesis) {
-        String text = extractText(hypothesis);
+        /*String text = extractText(hypothesis);
         if (text.isEmpty()) {
             textView.setText(prevText);
         } else {
             firstTrans.translate(text);
-        }
+        }*/
     }
 
     @Override
     public void onResult(String hypothesis) {
-        String text = extractText(hypothesis);
+        /*String text = extractText(hypothesis);
         if (text.isEmpty()) {
             prevText = text;
             textView.setText(text);
         } else {
             secondTrans.translate(text);
-        }
+        }*/
     }
 
     @Override
@@ -280,6 +377,7 @@ public class AudioCaptureService extends Service implements RecognitionListener 
         Log.d("AAA", "onTimeout");
         stopSelf();
     }
+
 }
 
 
