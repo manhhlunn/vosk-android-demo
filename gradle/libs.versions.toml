@@ -1,0 +1,31 @@
+[versions]
+composeBom = "2024.02.00"
+coroutines = "1.7.3"
+dagger = "2.60.1"
+mlkit-translate = "17.0.2"
+sherpa-onnx = "1.10.37"
+ksp = "2.3.9"
+vosk = "0.3.47"
+jna = "5.13.0"
+
+[libraries]
+# Jetpack Compose
+androidx-compose-bom = { group = "androidx.compose", name = "compose-bom", version.ref = "composeBom" }
+androidx-compose-material3 = { group = "androidx.compose.material3", name = "material3" }
+androidx-compose-ui = { group = "androidx.compose.ui", name = "ui" }
+androidx-compose-ui-tooling-preview = { group = "androidx.compose.ui", name = "ui-tooling-preview" }
+
+# Coroutines (Dùng cho StateFlow)
+kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-android", version.ref = "coroutines" }
+
+# AI & Dịch thuật
+mlkit-translate = { group = "com.google.mlkit", name = "translate", version.ref = "mlkit-translate" }
+sherpa-onnx = { group = "com.k2-fsa", name = "sherpa-onnx", version.ref = "sherpa-onnx" }
+vosk-android = { group = "com.alphacephei", name = "vosk-android", version.ref = "vosk" }
+jna = { group = "net.java.dev.jna", name = "jna", version.ref = "jna" }
+
+# Hilt (Nếu bạn cần Dependency Injection như app cũ)
+hilt-android = { group = "com.google.dagger", name = "hilt-android", version.ref = "dagger" }
+hilt-android-compiler = { group = "com.google.dagger", name = "hilt-android-compiler", version.ref = "dagger" }
+
+[plugins]
