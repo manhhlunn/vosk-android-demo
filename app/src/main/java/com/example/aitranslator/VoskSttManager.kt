@@ -66,15 +66,15 @@ class VoskSttManager(private val context: Context) {
     }
 
     private fun extractText(jsonStr: String): String {
-        return try {
-            val startIndex = jsonStr.indexOf(":") + 1
-            val endIndex = jsonStr.lastIndexOf("\"")
-            val text = jsonStr.substring(startIndex, endIndex).trim().removePrefix("\"")
-            text
-        } catch (e: Exception) {
-            e.printStackTrace()
-            ""
-        }
+        val startIndex = jsonStr.indexOf("\"text\"")
+        if (startIndex == -1) return ""
+        val colonIndex = jsonStr.indexOf(":", startIndex)
+        if (colonIndex == -1) return ""
+        val quote1 = jsonStr.indexOf("\"", colonIndex)
+        if (quote1 == -1) return ""
+        val quote2 = jsonStr.indexOf("\"", quote1 + 1)
+        if (quote2 == -1) return ""
+        return jsonStr.substring(quote1 + 1, quote2).trim()
     }
 }
 

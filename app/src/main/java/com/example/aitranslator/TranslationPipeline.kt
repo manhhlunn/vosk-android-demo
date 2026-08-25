@@ -12,6 +12,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
 import android.util.Log
 
 data class SubtitleState(
@@ -27,7 +28,10 @@ class TranslationPipeline(private val scope: CoroutineScope) {
         .build()
     
     private val mlKitTranslator = Translation.getClient(options)
-    private val client = OkHttpClient()
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(3, TimeUnit.SECONDS)
+        .readTimeout(3, TimeUnit.SECONDS)
+        .build()
 
     private val _subtitle = MutableStateFlow(SubtitleState())
     val subtitle: StateFlow<SubtitleState> = _subtitle.asStateFlow()

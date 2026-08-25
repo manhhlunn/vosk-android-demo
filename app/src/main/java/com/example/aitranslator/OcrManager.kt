@@ -44,6 +44,11 @@ class OcrManager {
             .addOnFailureListener { e ->
                 Log.e("AITranslator", "OCR Failed", e)
             }
+            .addOnCompleteListener {
+                // Optimize: Giải phóng memory sau khi ML Kit lấy xong dữ liệu
+                cropped.recycle()
+                bitmap.recycle()
+            }
     }
     
     fun close() {

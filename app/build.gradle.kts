@@ -44,10 +44,10 @@ dependencies {
     implementation(libs.androidx.compose.material3)
     
     // Core & Activity
-    implementation("androidx.core:core-ktx:1.12.0")
-    implementation("androidx.activity:activity-compose:1.8.2")
-    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.7.0")
-    implementation("androidx.savedstate:savedstate-ktx:1.2.1")
+    implementation(libs.androidx.core.ktx)
+    implementation(libs.androidx.activity.compose)
+    implementation(libs.androidx.lifecycle.runtime.ktx)
+    implementation(libs.androidx.savedstate.ktx)
 
     // Quản lý luồng và bất đồng bộ
     implementation(libs.kotlinx.coroutines.android)
@@ -56,8 +56,16 @@ dependencies {
     implementation(libs.vosk.android) {
         exclude(group = "net.java.dev.jna")
     }
-    implementation("net.java.dev.jna:jna:5.13.0@aar")
+    implementation(libs.jna)
     implementation(libs.mlkit.translate)
-    implementation("com.google.mlkit:text-recognition:16.0.1")
-    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation(libs.text.recognition)
+    implementation(libs.okhttp)
+
+    // Testing
+    testImplementation(libs.junit)
+    androidTestImplementation(libs.androidx.test.ext.junit)
+    androidTestImplementation(libs.androidx.espresso.core)
+    androidTestImplementation(libs.androidx.compose.ui.test.junit4)
+    debugImplementation(libs.androidx.compose.ui.test.manifest)
+    testImplementation(libs.kotlinx.coroutines.test)
 }

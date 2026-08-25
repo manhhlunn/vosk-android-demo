@@ -80,6 +80,7 @@ class ScreenCaptureManager(
                 
                 // Cắt bỏ phần viền thừa (rowPadding) do GPU sinh ra
                 val croppedBitmap = Bitmap.createBitmap(bitmap, 0, 0, displayMetricsWidth, displayMetricsHeight)
+                bitmap.recycle() // Optimize: Giải phóng bộ nhớ ảnh thừa
                 onFrameAvailable(croppedBitmap)
             } catch (e: Exception) {
                 e.printStackTrace()
