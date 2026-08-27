@@ -79,7 +79,7 @@ class ScreenCaptureManager(
                 
                 if (reusableBitmap == null || reusableBitmap!!.width != bitmapWidth || reusableBitmap!!.height != displayMetricsHeight) {
                     reusableBitmap?.recycle()
-                    reusableBitmap = Bitmap.createBitmap(bitmapWidth, displayMetricsHeight, Bitmap.Config.ARGB_8888)
+                    reusableBitmap = createBitmap(bitmapWidth, displayMetricsHeight)
                 }
                 
                 reusableBitmap!!.copyPixelsFromBuffer(buffer)

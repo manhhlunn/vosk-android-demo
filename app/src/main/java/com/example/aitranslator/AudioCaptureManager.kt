@@ -70,15 +70,11 @@ class AudioCaptureManager(
 
         captureJob = scope.launch(Dispatchers.IO) {
             val buffer = ShortArray(chunkSize)
-            var logCounter = 0
             try {
                 while (isActive && isRecording) {
                     val rec = recorder ?: break
                     // Đọc chính xác từng chunk 100ms
                     val readSize = rec.read(buffer, 0, buffer.size)
-                    if (logCounter++ % 100 == 0) {
-                        Log.d("AITranslator", "AudioCapture: streaming chunk of $readSize shorts")
-                    }
                     if (readSize > 0 && isActive && isRecording) {
                         onAudioData(buffer, readSize)
                     }
