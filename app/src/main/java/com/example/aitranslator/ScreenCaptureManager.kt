@@ -20,6 +20,7 @@ class ScreenCaptureManager(
     private var imageReader: ImageReader? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var lastTime = 0L
+    private var reusableBitmap: Bitmap? = null
 
     @SuppressLint("WrongConstant")
     fun startCapturing(onFrameAvailable: (Bitmap) -> Unit) {
@@ -75,13 +76,16 @@ class ScreenCaptureManager(
                 val rowPadding = rowStride - pixelStride * displayMetricsWidth
                 
                 val bitmapWidth = displayMetricsWidth + rowPadding / pixelStride
-                val bitmap = createBitmap(bitmapWidth, displayMetricsHeight)
-                bitmap.copyPixelsFromBuffer(buffer)
                 
-                // Cắt bỏ phần viền thừa (rowPadding) do GPU sinh ra
-                val croppedBitmap = Bitmap.createBitmap(bitmap, 0, 0, displayMetricsWidth, displayMetricsHeight)
-                bitmap.recycle() // Optimize: Giải phóng bộ nhớ ảnh thừa
-                onFrameAvailable(croppedBitmap)
+                if (reusableBitmap == null || reusableBitmap!!.width != bitmapWidth || reusableBitmap!!.height != displayMetricsHeight) {
+                    reusableBitmap?.recycle()
+                    reusableBitmap = Bitmap.createBitmap(bitmapWidth, displayMetricsHeight, Bitmap.Config.ARGB_8888)
+                }
+                
+                reusableBitmap!!.copyPixelsFromBuffer(buffer)
+                
+                // Truyền trực tiếp ảnh gốc (chưa cắt padding) cho OcrManager để tiết kiệm 10MB phân bổ RAM mỗi giây
+                onFrameAvailable(reusableBitmap!!)
             } catch (e: Exception) {
                 e.printStackTrace()
             } finally {
@@ -95,5 +99,7 @@ class ScreenCaptureManager(
         imageReader?.close()
         virtualDisplay = null
         imageReader = null
+        reusableBitmap?.recycle()
+        reusableBitmap = null
     }
 }

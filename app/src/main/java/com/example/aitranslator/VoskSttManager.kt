@@ -10,20 +10,39 @@ import org.vosk.android.StorageService
 import android.util.Log
 
 class VoskSttManager(private val context: Context) {
+    private val lock = Any()
     private var model: Model? = null
     private var recognizer: Recognizer? = null
+    private var isClosed = false
+    
+    private val textRegex = "\"text\"\\s*:\\s*\"([^\"]*)\"".toRegex()
+    private val partialRegex = "\"partial\"\\s*:\\s*\"([^\"]*)\"".toRegex()
 
     private val _sttState = MutableStateFlow<SttResult>(SttResult.Idle)
     val sttState: StateFlow<SttResult> = _sttState.asStateFlow()
 
     fun initModel(modelName: String, onReady: () -> Unit) {
         Log.d("AITranslator", "Initializing Vosk model: $modelName")
-        StorageService.unpack(context, modelName, "model",
+        stop()
+
+        isClosed = false
+        StorageService.unpack(context, modelName, modelName,
             { m: Model ->
-                model = m
-                recognizer = Recognizer(model, 16000.0f)
-                Log.d("AITranslator", "Vosk model initialized successfully.")
-                onReady()
+                synchronized(lock) {
+                    if (isClosed) {
+                        try { m.close() } catch (e: Exception) {}
+                        return@unpack
+                    }
+                    try {
+                        model = m
+                        recognizer = Recognizer(model, 16000.0f)
+                        Log.d("AITranslator", "Vosk model initialized successfully.")
+                        onReady()
+                    } catch (e: Exception) {
+                        Log.e("AITranslator", "Failed to create Recognizer", e)
+                        _sttState.value = SttResult.Error(e.message ?: "Failed to create Recognizer")
+                    }
+                }
             },
             { exception ->
                 Log.e("AITranslator", "Failed to init Vosk model", exception)
@@ -33,48 +52,81 @@ class VoskSttManager(private val context: Context) {
     }
 
     fun processAudio(data: ShortArray, size: Int) {
-        val rec = recognizer ?: return
-        val isFinal = rec.acceptWaveForm(data, size)
-        
-        if (isFinal) {
-            val result = extractText(rec.result)
-            if (result.isNotBlank()) {
-                Log.d("AITranslator", "Vosk Final: $result")
-                _sttState.value = SttResult.Final(result)
-            }
-        } else {
-            val partial = extractText(rec.partialResult)
-            if (partial.isNotBlank()) {
-                Log.d("AITranslator", "Vosk Partial: $partial")
-                _sttState.value = SttResult.Partial(partial)
+        synchronized(lock) {
+            if (isClosed) return
+            val rec = recognizer ?: return
+            try {
+                val isFinal = rec.acceptWaveForm(data, size)
+                if (isFinal) {
+                    val raw = rec.result
+                    val result = extractText(raw)
+                    if (result.isNotBlank()) {
+                        Log.d("AITranslator", "Vosk Final: $result (raw: $raw)")
+                        _sttState.value = SttResult.Final(result)
+                    }
+                } else {
+                    val raw = rec.partialResult
+                    val partial = extractText(raw)
+                    if (partial.isNotBlank()) {
+                        Log.d("AITranslator", "Vosk Partial: $partial (raw: $raw)")
+                        _sttState.value = SttResult.Partial(partial)
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e("AITranslator", "Error in processAudio", e)
             }
         }
     }
 
     fun stop() {
-        recognizer?.let { rec ->
-            val finalRes = extractText(rec.finalResult)
-            if (finalRes.isNotBlank()) {
-                Log.d("AITranslator", "Vosk Last Final: $finalRes")
-                _sttState.value = SttResult.Final(finalRes)
+        synchronized(lock) {
+            isClosed = true
+            recognizer?.let { rec ->
+                try {
+                    val raw = rec.finalResult
+                    val finalRes = extractText(raw)
+                    if (finalRes.isNotBlank()) {
+                        Log.d("AITranslator", "Vosk Last Final: $finalRes (raw: $raw)")
+                        _sttState.value = SttResult.Final(finalRes)
+                    }
+                } catch (e: Exception) {
+                    Log.e("AITranslator", "Error getting finalResult on stop", e)
+                } finally {
+                    try {
+                        rec.close()
+                    } catch (e: Exception) {
+                        Log.e("AITranslator", "Error closing recognizer", e)
+                    }
+                }
             }
-            rec.close()
+            recognizer = null
+
+            try {
+                model?.close()
+            } catch (e: Exception) {
+                Log.e("AITranslator", "Error closing model", e)
+            }
+            model = null
         }
-        recognizer = null
-        model?.close()
-        model = null
     }
 
     private fun extractText(jsonStr: String): String {
-        val startIndex = jsonStr.indexOf("\"text\"")
-        if (startIndex == -1) return ""
-        val colonIndex = jsonStr.indexOf(":", startIndex)
-        if (colonIndex == -1) return ""
-        val quote1 = jsonStr.indexOf("\"", colonIndex)
-        if (quote1 == -1) return ""
-        val quote2 = jsonStr.indexOf("\"", quote1 + 1)
-        if (quote2 == -1) return ""
-        return jsonStr.substring(quote1 + 1, quote2).trim()
+        if (jsonStr.isBlank()) return ""
+        return try {
+            val json = org.json.JSONObject(jsonStr)
+            when {
+                json.has("text") -> json.optString("text", "").trim()
+                json.has("partial") -> json.optString("partial", "").trim()
+                else -> ""
+            }
+        } catch (e: Exception) {
+            // Fallback parse
+            val textMatch = textRegex.find(jsonStr)
+            if (textMatch != null) return textMatch.groupValues[1].trim()
+            val partialMatch = partialRegex.find(jsonStr)
+            if (partialMatch != null) return partialMatch.groupValues[1].trim()
+            ""
+        }
     }
 }
 

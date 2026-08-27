@@ -19,6 +19,7 @@ import android.util.Log
 import android.view.Gravity
 import android.view.WindowManager
 import androidx.annotation.RequiresApi
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -27,11 +28,16 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Text
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -42,6 +48,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.app.NotificationCompat
@@ -51,6 +59,16 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import androidx.compose.animation.core.Animatable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.unit.TextUnit
 import kotlinx.coroutines.launch
 
 class SubtitleOverlayService : Service() {
@@ -71,6 +89,7 @@ class SubtitleOverlayService : Service() {
 
     private var screenCaptureManager: ScreenCaptureManager? = null
     private var ocrManager: OcrManager? = null
+    private var currentMode by mutableStateOf("AUDIO")
 
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private var lifecycleOwner: CustomLifecycleOwner? = null
@@ -117,6 +136,7 @@ class SubtitleOverlayService : Service() {
 
     @RequiresApi(Build.VERSION_CODES.O)
     private fun initOverlayView() {
+        val currentSettings = SettingsRepository.settings.value
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -125,7 +145,8 @@ class SubtitleOverlayService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            y = 100
+            x = currentSettings.captionX
+            y = currentSettings.captionY
         }
 
         composeView = ComposeView(this).apply {
@@ -133,36 +154,74 @@ class SubtitleOverlayService : Service() {
                 val subtitleState by translationPipeline.subtitle.collectAsState()
                 val settings by SettingsRepository.settings.collectAsState()
 
+                val windowInfo = androidx.compose.ui.platform.LocalWindowInfo.current
+                val density = LocalDensity.current
+                val screenWidth = with(density) { windowInfo.containerSize.width.toDp() }
+                
+                // Tính toán chiều cao cố định để Window không bao giờ thay đổi kích thước, tránh giật lag
+                val boxHeight = remember(settings.textSize) {
+                    with(density) {
+                        val estimatedLineHeight = settings.textSize.sp.toDp() * 1.5f
+                        val originalLineHeight = (settings.textSize * 0.7f).sp.toDp() * 1.5f
+                        val totalNeeded = (estimatedLineHeight * 3) + originalLineHeight + 32.dp // 3 dòng dịch + 1 dòng gốc + padding
+                        maxOf(100.dp, totalNeeded)
+                    }
+                }
+
+                val scrollState = rememberScrollState()
+                LaunchedEffect(scrollState.maxValue) {
+                    scrollState.animateScrollTo(scrollState.maxValue, animationSpec = tween(300))
+                }
+
                 Box(
                     modifier = Modifier
                         .pointerInput(Unit) {
-                            detectDragGestures { change, dragAmount ->
+                            detectDragGestures(
+                                onDragEnd = {
+                                    val current = SettingsRepository.settings.value
+                                    SettingsRepository.updateSettings(
+                                        current.copy(
+                                            captionX = params.x,
+                                            captionY = params.y
+                                        )
+                                    )
+                                }
+                            ) { change, dragAmount ->
                                 change.consume()
                                 params.x += dragAmount.x.toInt()
                                 params.y -= dragAmount.y.toInt()
                                 windowManager.updateViewLayout(this@apply, params)
                             }
                         }
-                        .background(Color.Black.copy(alpha = settings.bgOpacity))
-                        .padding(16.dp)
+                        .width(screenWidth * 0.9f)
+                        .height(boxHeight)
+                        .background(Color.Black.copy(alpha = settings.bgOpacity), shape = RoundedCornerShape(12.dp))
+                        .padding(16.dp),
+                    contentAlignment = Alignment.BottomStart
                 ) {
                     Column(
-                        horizontalAlignment = Alignment.CenterHorizontally
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .verticalScroll(scrollState),
+                        horizontalAlignment = Alignment.Start,
+                        verticalArrangement = Arrangement.Bottom
                     ) {
-                        if (subtitleState.originalText.isNotBlank()) {
-                            Text(
+                        if (settings.showOriginalText && subtitleState.originalText.isNotBlank()) {
+                            DiffAnimatedText(
                                 text = subtitleState.originalText,
                                 color = Color(settings.originalColor),
-                                fontSize = (settings.textSize * 0.7f).sp
+                                fontSize = (settings.textSize * 0.7f).sp,
+                                enableAnimation = true
                             )
                             Spacer(modifier = Modifier.padding(2.dp))
                         }
-                        Text(
+                        DiffAnimatedText(
                             text = subtitleState.translatedText,
                             color = if (subtitleState.isDraft) Color(settings.draftColor) else Color(
                                 settings.finalColor
                             ),
-                            fontSize = settings.textSize.sp
+                            fontSize = settings.textSize.sp,
+                            enableAnimation = true
                         )
                     }
                 }
@@ -178,15 +237,16 @@ class SubtitleOverlayService : Service() {
 
     @RequiresApi(Build.VERSION_CODES.O)
     private fun initSelectorOverlay() {
+        val currentSettings = SettingsRepository.settings.value
         val params = WindowManager.LayoutParams(
-            800, 400,
+            currentSettings.ocrWidth, currentSettings.ocrHeight,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = 200
-            y = 500
+            x = currentSettings.ocrX
+            y = currentSettings.ocrY
         }
 
         selectorView = ComposeView(this).apply {
@@ -194,7 +254,7 @@ class SubtitleOverlayService : Service() {
                 var isCapturing by remember { mutableStateOf(false) }
 
                 if (isCapturing) {
-                    androidx.compose.runtime.LaunchedEffect(Unit) {
+                    LaunchedEffect(Unit) {
                         params.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
                         windowManager.updateViewLayout(this@apply, params)
                     }
@@ -206,12 +266,21 @@ class SubtitleOverlayService : Service() {
                             .border(4.dp, Color.Yellow)
                             .background(Color.Black.copy(alpha = 0.2f))
                     ) {
-                        // Kéo thả toàn bộ box để di chuyển
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .pointerInput(Unit) {
-                                    detectDragGestures { change, dragAmount ->
+                                    detectDragGestures(
+                                        onDragEnd = {
+                                            val s = SettingsRepository.settings.value
+                                            SettingsRepository.updateSettings(
+                                                s.copy(
+                                                    ocrX = params.x,
+                                                    ocrY = params.y
+                                                )
+                                            )
+                                        }
+                                    ) { change, dragAmount ->
                                         change.consume()
                                         params.x += dragAmount.x.toInt()
                                         params.y += dragAmount.y.toInt()
@@ -220,7 +289,6 @@ class SubtitleOverlayService : Service() {
                                 }
                         )
 
-                        // Nút Bắt Đầu OCR
                         Button(
                             onClick = {
                                 isCapturing = true
@@ -238,7 +306,7 @@ class SubtitleOverlayService : Service() {
                                     ocrManager?.processBitmap(bitmap, rect) { text ->
                                         if (text.isNotBlank() && text != lastText) {
                                             lastText = text
-                                            translationPipeline.translateFinal(text)
+                                            translationPipeline.translateFinal(text, appendContext = false)
                                         }
                                     }
                                 }
@@ -248,21 +316,32 @@ class SubtitleOverlayService : Service() {
                             Text("Bắt đầu OCR")
                         }
 
-                        // Góc dưới bên phải để Kéo thả Resize
                         Box(
                             modifier = Modifier
                                 .align(Alignment.BottomEnd)
-                                .size(40.dp)
+                                .size(48.dp)
+                                .padding(8.dp)
                                 .background(Color.Yellow)
                                 .pointerInput(Unit) {
-                                    detectDragGestures { change, dragAmount ->
+                                    detectDragGestures(
+                                        onDragEnd = {
+                                            val s = SettingsRepository.settings.value
+                                            SettingsRepository.updateSettings(
+                                                s.copy(
+                                                    ocrWidth = params.width,
+                                                    ocrHeight = params.height
+                                                )
+                                            )
+                                        }
+                                    ) { change, dragAmount ->
                                         change.consume()
                                         params.width = (params.width + dragAmount.x.toInt()).coerceAtLeast(100)
                                         params.height = (params.height + dragAmount.y.toInt()).coerceAtLeast(100)
                                         windowManager.updateViewLayout(this@apply, params)
                                     }
                                 }
-                        )
+                                .padding(8.dp)
+                        ) {     }
                     }
                 }
             }
@@ -289,9 +368,9 @@ class SubtitleOverlayService : Service() {
         val mode = intent?.getStringExtra("mode") ?: "AUDIO"
 
         if (resultCode == Activity.RESULT_OK && data != null) {
+            currentMode = mode
             Log.d("AITranslator", "MediaProjection intent received. Starting in mode: $mode")
 
-            // Dọn dẹp session cũ nếu đang chạy để tránh đụng độ thread (Crash SIGABRT)
             audioManager?.stopCapturing()
             audioManager = null
             sttManager.stop()
@@ -314,12 +393,26 @@ class SubtitleOverlayService : Service() {
                 }
             } else if (mode == "OCR") {
                 ocrManager = OcrManager()
-                val metrics = resources.displayMetrics
+                
+                val widthPixels: Int
+                val heightPixels: Int
+                val densityDpi = resources.configuration.densityDpi
+                
+                if (SDK_INT >= Build.VERSION_CODES.R) {
+                    val bounds = windowManager.currentWindowMetrics.bounds
+                    widthPixels = bounds.width()
+                    heightPixels = bounds.height()
+                } else {
+                    val metrics = resources.displayMetrics
+                    widthPixels = metrics.widthPixels
+                    heightPixels = metrics.heightPixels
+                }
+                
                 screenCaptureManager = ScreenCaptureManager(
                     mediaProjection!!,
-                    metrics.widthPixels,
-                    metrics.heightPixels,
-                    metrics.densityDpi
+                    widthPixels,
+                    heightPixels,
+                    densityDpi
                 )
                 initSelectorOverlay()
             }
@@ -332,12 +425,15 @@ class SubtitleOverlayService : Service() {
 
     @RequiresApi(Build.VERSION_CODES.Q)
     private fun startAudioCapture() {
-        val config = AudioPlaybackCaptureConfiguration.Builder(mediaProjection!!)
+        val mp = mediaProjection ?: return
+        val config = AudioPlaybackCaptureConfiguration.Builder(mp)
             .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+            .addMatchingUsage(AudioAttributes.USAGE_GAME)
+            .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
             .build()
 
         audioManager = AudioCaptureManager(config)
-        audioManager?.startCapturing { buffer, size ->
+        audioManager?.startCapturing(serviceScope) { buffer, size ->
             sttManager.processAudio(buffer, size)
         }
     }
@@ -380,3 +476,57 @@ inline fun <reified T : Parcelable> Intent.parcelable(key: String): T? =
         SDK_INT >= Build.VERSION_CODES.TIRAMISU -> getParcelableExtra(key, T::class.java)
         else -> getParcelableExtra(key) as? T
     }
+
+@Composable
+fun DiffAnimatedText(
+    text: String,
+    color: Color,
+    fontSize: TextUnit,
+    modifier: Modifier = Modifier,
+    enableAnimation: Boolean = true
+) {
+    if (!enableAnimation) {
+        Text(text = text, color = color, fontSize = fontSize, modifier = modifier)
+        return
+    }
+
+    var oldText by remember { mutableStateOf("") }
+    var currentText by remember { mutableStateOf(text) }
+    var animationTrigger by remember { mutableIntStateOf(0) }
+
+    if (text != currentText) {
+        oldText = currentText
+        currentText = text
+        animationTrigger++
+    }
+
+    val commonPrefixLength = currentText.commonPrefixWith(oldText).length
+    val shouldAnimate = commonPrefixLength > 2 && commonPrefixLength < currentText.length
+    
+    val initialAlpha = if (shouldAnimate) 0f else 1f
+    val alpha = remember(animationTrigger) { Animatable(initialAlpha) }
+    
+    LaunchedEffect(animationTrigger) {
+        if (shouldAnimate) {
+            alpha.animateTo(1f, animationSpec = tween(400))
+        }
+    }
+    
+    val annotatedString = buildAnnotatedString {
+        val prefix = currentText.substring(0, commonPrefixLength)
+        val suffix = currentText.substring(commonPrefixLength)
+        
+        withStyle(style = SpanStyle(color = color)) {
+            append(prefix)
+        }
+        withStyle(style = SpanStyle(color = color.copy(alpha = alpha.value))) {
+            append(suffix)
+        }
+    }
+    
+    Text(
+        text = annotatedString,
+        fontSize = fontSize,
+        modifier = modifier
+    )
+}

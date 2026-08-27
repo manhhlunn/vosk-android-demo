@@ -56,7 +56,7 @@ dependencies {
     implementation(libs.vosk.android) {
         exclude(group = "net.java.dev.jna")
     }
-    implementation(libs.jna)
+    implementation("net.java.dev.jna:jna:${libs.versions.jna.get()}@aar")
     implementation(libs.mlkit.translate)
     implementation(libs.text.recognition)
     implementation(libs.okhttp)
