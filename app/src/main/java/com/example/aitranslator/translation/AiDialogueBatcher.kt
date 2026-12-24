@@ -26,6 +26,7 @@ class AiDialogueBatcher(
     private val resolveCurrentTranslation: (key: String, sourceText: String) -> String,
     private val refineBatch: suspend (List<AiContextPair>, List<AiTargetItem>) -> AiRefineResult,
     private val onBatchRefined: suspend (List<RefinedItem>, Long) -> Unit,
+    private val onBatchFallback: (suspend (List<Pair<String, String>>) -> Unit)? = null,
     private val maxHistory: Int = 30,
     private val contextWindow: Int = 8,
     private val maxPending: Int = 6,
@@ -47,10 +48,8 @@ class AiDialogueBatcher(
     }
 ) {
     companion object {
+        private const val LONG_RATE_LIMIT_THRESHOLD_MS = 15_000L
         private val WHITESPACE_REGEX = Regex("\\s+")
-        private val PRONOUN_OR_DIALOGUE_NEED_AI_REGEX = Regex(
-            "(?i)\\b(?:i|me|my|mine|we|us|our|you|your|he|him|his|she|her|they|them|their|it|this|that|sir|ma'am|bro|man|dude|guy|kid)\\b"
-        )
         private val TRIVIAL_GREETING_SET = setOf(
             "hi", "hello", "hey", "ok", "okay", "yes", "no", "yeah", "nope", "thanks", "thank you", "bye"
         )
@@ -85,19 +84,11 @@ class AiDialogueBatcher(
             val trimmed = sourceText.trim()
             if (!sourceLanguage.usesSpaceSeparatedWords) {
                 val charCount = countUnits(trimmed, sourceLanguage)
-                return charCount >= 4 || trimmed.contains("?") || trimmed.contains("？") || trimmed.startsWith("-")
+                return charCount >= 3 || trimmed.contains("?") || trimmed.contains("？") || trimmed.startsWith("-")
             }
 
             val wordCount = countUnits(trimmed, sourceLanguage)
-            if (sourceLanguage != SourceLanguage.ENGLISH) {
-                return wordCount >= 3 || trimmed.contains("?") || trimmed.startsWith("-")
-            }
-            return wordCount >= 2 && (
-                wordCount >= 5 ||
-                    trimmed.contains("?") ||
-                    trimmed.startsWith("-") ||
-                    PRONOUN_OR_DIALOGUE_NEED_AI_REGEX.containsMatchIn(trimmed)
-                )
+            return wordCount >= 2 || trimmed.contains("?") || trimmed.startsWith("-")
         }
     }
 
@@ -249,6 +240,7 @@ class AiDialogueBatcher(
             }
 
             val refinedItems = mutableListOf<RefinedItem>()
+            val fallbackItems = mutableListOf<Pair<String, String>>()
             var staleGeneration = false
 
             queueMutex.withLock {
@@ -269,10 +261,26 @@ class AiDialogueBatcher(
                                 refinedItems.add(RefinedItem(key, item.sourceText, aiVi, result.engineTag))
                             }
                         }
-                        AiRefineResult.TransientFailure, AiRefineResult.RateLimited -> {
+                        AiRefineResult.TransientFailure -> {
                             for ((key, item) in batchSnapshot) {
                                 if (item.retryCount < maxRetries && !pendingBatch.containsKey(key)) {
                                     pendingBatch[key] = item.copy(retryCount = item.retryCount + 1)
+                                } else {
+                                    fallbackItems.add(key to item.sourceText)
+                                }
+                            }
+                            while (pendingBatch.size > maxPending) {
+                                val oldestKey = pendingBatch.keys.firstOrNull() ?: break
+                                pendingBatch.remove(oldestKey)
+                            }
+                        }
+                        AiRefineResult.RateLimited -> {
+                            val longCooldown = cooldownRemainingMs() > LONG_RATE_LIMIT_THRESHOLD_MS
+                            for ((key, item) in batchSnapshot) {
+                                if (!longCooldown && item.retryCount < maxRetries && !pendingBatch.containsKey(key)) {
+                                    pendingBatch[key] = item.copy(retryCount = item.retryCount + 1)
+                                } else {
+                                    fallbackItems.add(key to item.sourceText)
                                 }
                             }
                             while (pendingBatch.size > maxPending) {
@@ -281,7 +289,10 @@ class AiDialogueBatcher(
                             }
                         }
                         AiRefineResult.Skipped -> {
-                            // Quota cạn / bị tắt / lỗi xác thực -> không retry
+                            // Quota cạn / bị tắt / lỗi xác thực -> không retry, chuyển fallback HTTP nếu được bật
+                            for ((key, item) in batchSnapshot) {
+                                fallbackItems.add(key to item.sourceText)
+                            }
                         }
                     }
                 }
@@ -289,6 +300,8 @@ class AiDialogueBatcher(
 
             if (!staleGeneration && refinedItems.isNotEmpty()) {
                 onBatchRefined(refinedItems, duration)
+            } else if (!staleGeneration && fallbackItems.isNotEmpty()) {
+                onBatchFallback?.invoke(fallbackItems)
             }
         } finally {
             withContext(NonCancellable) {
@@ -298,6 +311,18 @@ class AiDialogueBatcher(
                     if (pendingBatch.isNotEmpty() && isActive()) {
                         scheduleLocked()
                     }
+                }
+            }
+        }
+    }
+
+    suspend fun updateHistoryTranslations(items: List<RefinedItem>) {
+        if (items.isEmpty()) return
+        queueMutex.withLock {
+            for (item in items) {
+                val hIdx = dialogueHistory.indexOfFirst { normalizeCacheKey(it.sourceText) == item.key }
+                if (hIdx >= 0) {
+                    dialogueHistory[hIdx] = AiContextPair(item.sourceText, item.translated)
                 }
             }
         }

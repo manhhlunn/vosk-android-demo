@@ -229,19 +229,21 @@ internal fun AiMovieTab(
                     .fillMaxWidth()
                     .padding(14.dp)
             ) {
-                SectionTitle("AI Ngữ cảnh (Gemini / Local)")
+                SectionTitle("Nguồn dịch nâng cao (AI / HTTP)")
 
                 val aiSubtitle = when (providerMode) {
                     AiProviderMode.GEMINI_ONLY ->
-                        "Gemini · Đã dùng ${settings.aiCallsToday} lượt hôm nay (${apiKeys.size} key) · ${settings.aiSpeedProfile.displayName}"
+                        "Gemini Cloud · Đã dùng ${settings.aiCallsToday} lượt (${apiKeys.size} key) · ${settings.aiSpeedProfile.displayName}"
+                    AiProviderMode.GOOGLE_HTTP ->
+                        "Google Dịch (HTTP) · Miễn phí, nhanh ~300ms, không cần API key"
                     AiProviderMode.LOCAL_ONLY ->
                         "AI Local (Offline) · ${if (isLocalModelReady) "Model sẵn sàng" else "Chưa tải model"}"
                     AiProviderMode.AUTO ->
-                        "Tự động · Gemini (đã dùng ${settings.aiCallsToday} lượt) → AI Local (${if (isLocalModelReady) "Sẵn sàng" else "Chưa tải"})"
+                        "Tự động · Gemini (${settings.aiCallsToday} lượt) → ${if (isLocalModelReady) "AI Local" else "Google HTTP"}"
                 }
 
                 SettingSwitchRow(
-                    title = "Bật AI tinh chỉnh ngữ cảnh",
+                    title = "Bật dịch nâng cao (AI / Google HTTP)",
                     subtitle = aiSubtitle,
                     checked = settings.aiRefineEnabled,
                     onCheckedChange = { checked -> SettingsRepository.update { it.copy(aiRefineEnabled = checked) } }
@@ -251,38 +253,73 @@ internal fun AiMovieTab(
                     Spacer(modifier = Modifier.height(10.dp))
 
                     Text(
-                        text = "Nguồn AI tinh chỉnh",
+                        text = "Chọn nguồn dịch nâng cao",
                         style = MaterialTheme.typography.labelMedium,
                         color = Color.Gray,
                         modifier = Modifier.fillMaxWidth()
                     )
                     Spacer(modifier = Modifier.height(6.dp))
-                    Row(
+                    Column(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        AiProviderMode.entries.forEach { mode ->
-                            ModeChoiceButton(
-                                label = mode.buttonLabel,
-                                selected = providerMode == mode,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .heightIn(min = 48.dp)
+                        AiProviderMode.entries.chunked(2).forEach { rowModes ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                SettingsRepository.update { it.copy(aiProviderModeCode = mode.code) }
+                                rowModes.forEach { mode ->
+                                    ModeChoiceButton(
+                                        label = mode.buttonLabel,
+                                        selected = providerMode == mode,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp)
+                                    ) {
+                                        SettingsRepository.update { it.copy(aiProviderModeCode = mode.code) }
+                                    }
+                                }
                             }
                         }
                     }
 
-                    if (providerMode == AiProviderMode.AUTO) {
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Text(
-                            text = "Ưu tiên Gemini Cloud; tự chuyển ngay sang AI Local nếu hết lượt/429 hoặc mất mạng mà vẫn giữ mạch xưng hô.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Color.Gray,
-                            modifier = Modifier.fillMaxWidth()
-                        )
+                    when (providerMode) {
+                        AiProviderMode.GOOGLE_HTTP -> {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = Color(0xFFE3F2FD),
+                                border = BorderStroke(1.dp, Color(0xFF90CAF9)),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = "Chế độ Google Dịch (HTTP): bỏ qua Gemini & AI Local, dịch trực tiếp qua Google Translate (~300ms), không tốn API key hay RAM.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color(0xFF0D47A1),
+                                    modifier = Modifier.padding(10.dp)
+                                )
+                            }
+                        }
+                        AiProviderMode.GEMINI_ONLY -> {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = "Chạy thẳng ML Kit → Gemini (bỏ trễ HTTP ở giữa); chỉ tự dự phòng sang Google HTTP nếu mọi key/model đều 429.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color.Gray,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        AiProviderMode.AUTO -> {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = "Ưu tiên Gemini Cloud; tự chuyển sang AI Local (nếu đã tải) hoặc Google HTTP khi hết lượt/429 mà không làm đứt phụ đề.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color.Gray,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        AiProviderMode.LOCAL_ONLY -> Unit
                     }
 
                     if (showLocalControls) {

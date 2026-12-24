@@ -219,14 +219,16 @@ class LiveCaptionCoordinator internal constructor(
         refinedItems: List<AiDialogueBatcher.RefinedItem>,
         duration: Long
     ) {
+        if (!isLiveCaptionActive()) return
         var updatedVisible = false
         val currentLines = latestCaptionLines
         val visibleKeys = currentLines.map { normalizeCacheKey(it) }.toSet()
 
         for (item in refinedItems) {
+            val isAi = item.engineTag != "GOOGLE_HTTP_FALLBACK"
             liveCaptionLineCache.put(
                 item.key,
-                CachedLine(item.translated, isHighQuality = true, isAiRefined = true)
+                CachedLine(item.translated, isHighQuality = true, isAiRefined = isAi)
             )
             LiveCaptionLogger.logTranslateResult(
                 item.sourceText, item.translated, duration, isCached = true, engine = item.engineTag
@@ -325,7 +327,9 @@ class LiveCaptionCoordinator internal constructor(
                 val cached = liveCaptionLineCache.get(key)
                 if (cached != null) {
                     LiveCaptionLogger.logTranslateCacheHit(line, adaptEndingPunctuation(line, cached.translation))
-                    scheduleGoogleUpgradeIfNeeded(line, idx, lines.size)
+                    if (translationPipeline.shouldUseGoogleHttpDirectly()) {
+                        scheduleGoogleUpgradeIfNeeded(line, idx, lines.size)
+                    }
                 }
             }
             refreshOverlay(lines)
@@ -443,7 +447,9 @@ class LiveCaptionCoordinator internal constructor(
         val cached = liveCaptionLineCache.get(key)
         if (cached != null) {
             LiveCaptionLogger.logTranslateCacheHit(line, adaptEndingPunctuation(line, cached.translation))
-            scheduleGoogleUpgradeIfNeeded(line, idx, totalLines)
+            if (translationPipeline.shouldUseGoogleHttpDirectly()) {
+                scheduleGoogleUpgradeIfNeeded(line, idx, totalLines)
+            }
             return true
         }
 
@@ -469,7 +475,8 @@ class LiveCaptionCoordinator internal constructor(
             LiveCaptionLogger.logTranslateResult(line, translated, duration, willCache, "ML_KIT")
 
             var upgradedDirectly = false
-            if (!isHighQ) {
+            val useGoogleHttp = translationPipeline.shouldUseGoogleHttpDirectly()
+            if (!isHighQ && useGoogleHttp) {
                 val deferRefresh = AtomicBoolean(waitForFastGoogle)
                 val googleJob = scheduleGoogleUpgradeIfNeeded(line, idx, totalLines, deferRefresh)
                 if (waitForFastGoogle && googleJob != null) {
@@ -483,7 +490,7 @@ class LiveCaptionCoordinator internal constructor(
                     upgradedDirectly = !googleJob.isActive && liveCaptionLineCache.get(key)?.isHighQuality == true
                 }
             }
-            // Nếu Google chưa kịp xong trong grace window -> đưa vào hàng đợi AI ngay để giảm độ trễ phim
+            // Nếu không dùng Google HTTP trực tiếp (Gemini / Local AI đang bật) hoặc Google chưa kịp xong -> đẩy vào AI ngay
             if (!upgradedDirectly && isCompleteSentence(line, idx, totalLines, lang)) {
                 recordDialogueAndMaybeEnqueueAi(line, key, translated)
             }
@@ -504,7 +511,8 @@ class LiveCaptionCoordinator internal constructor(
             val key = normalizeCacheKey(line)
             val cached = liveCaptionLineCache.get(key)
             if (cached != null) {
-                adaptEndingPunctuation(line, cached.translation)
+                val adapted = adaptEndingPunctuation(line, cached.translation)
+                TranslationPipeline.formatDisplayTranslation(adapted, cached.isAiRefined)
             } else if (idx == lines.lastIndex && !fallbackLastDraftSource.isNullOrEmpty()) {
                 val prevKey = normalizeCacheKey(fallbackLastDraftSource)
                 draftLineCache.get(prevKey)?.let { adaptEndingPunctuation(fallbackLastDraftSource, it) }

@@ -275,8 +275,11 @@ class TranslationAndModelsTest {
     }
 
     @Test
-    fun `parseGeminiBatchOutput skips thought parts and respects includeTechRules`() {
-        val targets = listOf(AiTargetItem(0, "We crossed the frontier.", "Chúng tôi qua biên giới."))
+    fun `parseGeminiBatchOutput skips thought parts, strips stray dash, and respects includeTechRules`() {
+        val targets = listOf(
+            AiTargetItem(0, "We crossed the frontier.", "Chúng tôi qua biên giới."),
+            AiTargetItem(1, "- Hold on!", "- Khoan đã!")
+        )
         val json = """
             {
               "candidates": [
@@ -284,7 +287,7 @@ class TranslationAndModelsTest {
                   "content": {
                     "parts": [
                       { "thought": true, "text": "[0] Thinking draft" },
-                      { "text": "[0] Ta đã vượt qua biên giới rồi." }
+                      { "text": "[0] - Ta đã vượt qua biên giới rồi.\n[1] - Khoan đã nào!" }
                     ]
                   }
                 }
@@ -298,5 +301,6 @@ class TranslationAndModelsTest {
             includeTechRules = false
         )
         assertEquals("Ta đã vượt qua biên giới rồi.", parsed[0])
+        assertEquals("- Khoan đã nào!", parsed[1])
     }
 }

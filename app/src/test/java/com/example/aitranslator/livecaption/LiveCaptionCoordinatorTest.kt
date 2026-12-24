@@ -85,11 +85,12 @@ class LiveCaptionCoordinatorTest {
             cacheCapacity = 2
         )
 
-        // 1. Dịch và tinh chỉnh AI dòng đầu
+        // 1. Dịch và tinh chỉnh AI dòng đầu (GEMINI_ONLY đẩy thẳng ML Kit -> AI, gắn ký hiệu ✦, không gọi thừa Google HTTP)
         coordinator.handleCaptionData(CaptionData("What are you doing?", Rect()), skipDebounce = true)
         advanceTimeBy(2_000L)
         runCurrent()
-        assertEquals("AI: Cậu đang làm gì vậy?", pipeline.subtitle.value.translatedText)
+        assertEquals("✦ AI: Bạn đang làm gì?", pipeline.subtitle.value.translatedText)
+        assertEquals(0, googleCalls.get())
 
         // 2. Thêm 2 câu khác để đẩy "What are you doing?" khỏi LRU cache (capacity = 2)
         coordinator.handleCaptionData(CaptionData("I am leaving now.", Rect()), skipDebounce = true)

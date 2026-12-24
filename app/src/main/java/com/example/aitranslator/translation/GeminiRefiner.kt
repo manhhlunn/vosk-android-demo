@@ -18,6 +18,7 @@ import org.json.JSONObject
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 sealed class AiRefineResult {
     data class Success(
@@ -126,7 +127,7 @@ class GeminiRefiner internal constructor(
                     "${movieGenre.promptGuidance} " +
                     "Keep Vietnamese pronouns strictly consistent across speakers using CONTEXT and MOVIE NOTE. " +
                     "Translate idioms, slang, and exclamations by natural meaning rather than word-for-word. " +
-                    "Keep each subtitle concise and easy to read in 2-3 seconds; preserve leading '- ' when speaker changes. " +
+                    "Keep each subtitle concise and easy to read in 2-3 seconds; preserve leading '- ' ONLY if the TARGET source text starts with '- ', otherwise do not add '- '. " +
                     "${translationMode.inputCorrectionGuidance} " +
                     "Treat draft only as a rough reference—rewrite it completely if it is literal or wrong due to input errors, without fabricating extra meaning. " +
                     "Output ONLY '[id] vietnamese_line' for each TARGET item, one per line, no quotes or extra commentary."
@@ -197,6 +198,9 @@ class GeminiRefiner internal constructor(
                     if (translated.startsWith("\"") && translated.endsWith("\"") && translated.length > 2) {
                         translated = translated.substring(1, translated.length - 1).trim()
                     }
+                    if (!target.sourceText.trimStart().startsWith("-") && translated.startsWith("- ")) {
+                        translated = translated.removePrefix("- ").trim()
+                    }
                     val polished = if (sourceLanguage == SourceLanguage.ENGLISH) {
                         TechGlossary.postprocessTranslation(target.sourceText, translated, includeTechRules)
                     } else {
@@ -221,6 +225,7 @@ class GeminiRefiner internal constructor(
     private val keyAuthCooldownUntil = ConcurrentHashMap<String, Long>()
     private val keyModelCooldownUntil = ConcurrentHashMap<String, Long>()
     private val unavailableModels = ConcurrentHashMap.newKeySet<String>()
+    private val keyRotationCursor = AtomicInteger(0)
 
     @Volatile
     private var lastCallAt = 0L
@@ -344,7 +349,12 @@ class GeminiRefiner internal constructor(
                 return@withContext AiRefineResult.RateLimited
             }
             lastCallAt = now
-            ready
+            if (ready.size > 1) {
+                val start = (keyRotationCursor.getAndIncrement() and Int.MAX_VALUE) % ready.size
+                List(ready.size) { idx -> ready[(start + idx) % ready.size] }
+            } else {
+                ready
+            }
         }
 
         val includeTech = settings.useTechGlossary
@@ -433,6 +443,10 @@ class GeminiRefiner internal constructor(
                                 sawAuthFailure = true
                                 Log.w(TAG, "Gemini auth error (${response.code}) trên key $masked -> thử key tiếp theo nếu có")
                                 continue@keyLoop
+                            }
+                            503 -> {
+                                Log.w(TAG, "Gemini 503 quá tải trên $modelId -> xoay sang model dự phòng kế tiếp")
+                                continue@modelLoop
                             }
                             in 500..599 -> {
                                 Log.w(TAG, "Gemini server error (${response.code}): ${bodyStr.take(150)}")

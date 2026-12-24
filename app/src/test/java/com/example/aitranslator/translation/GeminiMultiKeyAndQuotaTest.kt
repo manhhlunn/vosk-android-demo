@@ -349,4 +349,42 @@ class GeminiMultiKeyAndQuotaTest {
         // Không ghi đè model người dùng chọn khi fallback tạm thời do 429
         assertEquals("gemini-3.5-flash-lite", SettingsRepository.settings.value.geminiModel)
     }
+
+    @Test
+    fun `GeminiRefiner rotates to next model on HTTP 503 high demand`() = runTest {
+        val key1 = "AIzaSingleKey503"
+        SettingsRepository.resetForTest(
+            SubtitleSettings(
+                aiRefineEnabled = true,
+                geminiApiKey = key1,
+                geminiApiKeys = listOf(key1),
+                geminiModel = "gemini-3.1-flash-lite"
+            ),
+            quotaDate = "2026-12-24"
+        )
+        val triedModels = mutableListOf<String>()
+        val refiner = GeminiRefiner(
+            executeHttpOverride = { _, modelId, _ ->
+                triedModels.add(modelId)
+                if (modelId == "gemini-3.1-flash-lite") {
+                    GeminiHttpResponse(503, """{"error":{"message":"high demand"}}""", null)
+                } else {
+                    GeminiHttpResponse(
+                        200,
+                        """{"candidates":[{"content":{"parts":[{"text":"[0] Đi thôi!"}]}}]}""",
+                        null
+                    )
+                }
+            }
+        )
+
+        val result = refiner.refineDialogueBatch(
+            context = emptyList(),
+            targets = listOf(AiTargetItem(0, "Let's go!", "Hãy đi!")),
+            sourceLanguage = SourceLanguage.ENGLISH
+        )
+        assertTrue(result is AiRefineResult.Success)
+        assertEquals("Đi thôi!", (result as AiRefineResult.Success).translations[0])
+        assertEquals(listOf("gemini-3.1-flash-lite", "gemini-flash-lite-latest"), triedModels)
+    }
 }

@@ -11,11 +11,33 @@ import org.vosk.Recognizer
 import org.vosk.android.StorageService
 
 class VoskSttManager(private val context: Context) {
+    companion object {
+        private const val MAX_PARTIAL_WORDS = 16
+        private const val MAX_PARTIAL_CJK_CHARS = 28
+        private val WHITESPACE_REGEX = Regex("\\s+")
+
+        /**
+         * Tự động ngắt câu khi người nói liên tục không nghỉ để tránh Vosk gom thành
+         * một đoạn 35-50 từ dài ngoằng gây chậm và khó đọc phụ đề.
+         */
+        internal fun shouldForceFinalizePartial(partial: String): Boolean {
+            val trimmed = partial.trim()
+            if (trimmed.isEmpty()) return false
+            val hasSpaces = trimmed.any { it.isWhitespace() }
+            return if (hasSpaces) {
+                trimmed.split(WHITESPACE_REGEX).count { it.isNotBlank() } >= MAX_PARTIAL_WORDS
+            } else {
+                trimmed.count { !it.isWhitespace() } >= MAX_PARTIAL_CJK_CHARS
+            }
+        }
+    }
+
     private val lock = Any()
     private var model: Model? = null
     private var recognizer: Recognizer? = null
     private var isClosed = false
     private var loadGeneration = 0L
+    private var lastEmittedPartial: String = ""
 
     private val textRegex = "\"text\"\\s*:\\s*\"([^\"]*)\"".toRegex()
     private val partialRegex = "\"partial\"\\s*:\\s*\"([^\"]*)\"".toRegex()
@@ -54,6 +76,7 @@ class VoskSttManager(private val context: Context) {
                         val rec = Recognizer(m, 16000.0f)
                         model = m
                         recognizer = rec
+                        lastEmittedPartial = ""
                         ready = true
                         if (BuildConfig.DEBUG) {
                             Log.d("AITranslator", "Vosk model initialized successfully: $modelName")
@@ -89,6 +112,7 @@ class VoskSttManager(private val context: Context) {
                 if (isFinal) {
                     val raw = rec.result
                     val result = extractText(raw)
+                    lastEmittedPartial = ""
                     if (result.isNotBlank()) {
                         if (BuildConfig.DEBUG) {
                             Log.d("AITranslator", "Vosk Final: $result (raw: $raw)")
@@ -98,11 +122,22 @@ class VoskSttManager(private val context: Context) {
                 } else {
                     val raw = rec.partialResult
                     val partial = extractText(raw)
-                    if (partial.isNotBlank()) {
-                        if (BuildConfig.DEBUG) {
-                            Log.d("AITranslator", "Vosk Partial: $partial (raw: $raw)")
+                    if (partial.isNotBlank() && partial != lastEmittedPartial) {
+                        if (shouldForceFinalizePartial(partial)) {
+                            val forcedRaw = rec.finalResult
+                            val forcedFinal = extractText(forcedRaw).ifBlank { partial }
+                            lastEmittedPartial = ""
+                            if (BuildConfig.DEBUG) {
+                                Log.d("AITranslator", "Vosk Auto-Chunk Final: $forcedFinal")
+                            }
+                            _sttState.tryEmit(SttResult.Final(forcedFinal))
+                        } else {
+                            lastEmittedPartial = partial
+                            if (BuildConfig.DEBUG) {
+                                Log.d("AITranslator", "Vosk Partial: $partial")
+                            }
+                            _sttState.tryEmit(SttResult.Partial(partial))
                         }
-                        _sttState.tryEmit(SttResult.Partial(partial))
                     }
                 }
             } catch (e: Exception) {
@@ -115,6 +150,7 @@ class VoskSttManager(private val context: Context) {
         synchronized(lock) {
             isClosed = true
             loadGeneration++
+            lastEmittedPartial = ""
             recognizer?.let { rec ->
                 try {
                     val raw = rec.finalResult

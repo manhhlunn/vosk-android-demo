@@ -46,7 +46,7 @@ object LocalLlmPromptBuilder {
             "Translate ${sourceLanguage.promptLanguageName} movie subtitles into faithful, natural Vietnamese. " +
                 "${movieGenre.promptGuidance} " +
                 "Keep Vietnamese pronouns strictly consistent with MOVIE NOTE and CONTEXT. " +
-                "Keep lines concise for subtitles and preserve leading '- ' for speaker changes. " +
+                "Keep lines concise for subtitles and preserve leading '- ' ONLY if the TARGET source starts with '- '. " +
                 "${translationMode.inputCorrectionGuidance} " +
                 "Treat draft only as a rough hint; rewrite it if literal or wrong due to input errors, without fabricating extra meaning. " +
                 "Output ONLY '[id] vietnamese_line' per target line, with no quotes, notes, or explanations."
@@ -146,6 +146,10 @@ object LocalLlmOutputParser {
             text = text.substring(1, text.length - 1).trim()
         }
 
+        if (text.isEmpty()) return null
+        if (!target.sourceText.trimStart().startsWith("-") && text.startsWith("- ")) {
+            text = text.removePrefix("- ").trim()
+        }
         if (text.isEmpty()) return null
 
         val polished = if (sourceLanguage == SourceLanguage.ENGLISH) {

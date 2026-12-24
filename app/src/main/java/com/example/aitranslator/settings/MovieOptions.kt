@@ -163,9 +163,10 @@ enum class AiProviderMode(
     val displayName: String,
     val buttonLabel: String
 ) {
-    GEMINI_ONLY("gemini", "Chỉ Gemini (Cloud)", "Chỉ\nGemini"),
-    AUTO("auto", "Tự động (Gemini → Local)", "Tự động\n(Fallback)"),
-    LOCAL_ONLY("local", "Chỉ AI Local (Offline)", "Chỉ AI\nLocal");
+    GEMINI_ONLY("gemini", "Gemini AI (Cloud)", "Gemini\nCloud"),
+    GOOGLE_HTTP("google_http", "Google Dịch (HTTP)", "Google\nHTTP"),
+    AUTO("auto", "Tự động (Gemini → Local/HTTP)", "Tự động\n(Fallback)"),
+    LOCAL_ONLY("local", "AI Local (Offline)", "AI Local\n(Offline)");
 
     companion object {
         fun fromCode(code: String?): AiProviderMode =

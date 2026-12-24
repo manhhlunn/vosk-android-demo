@@ -188,6 +188,7 @@ class SettingsRepositoryTest {
         assertEquals(AiProviderMode.GEMINI_ONLY, AiProviderMode.fromCode(null))
         assertEquals(AiProviderMode.GEMINI_ONLY, AiProviderMode.fromCode("unknown"))
         assertEquals(AiProviderMode.AUTO, AiProviderMode.fromCode("auto"))
+        assertEquals(AiProviderMode.GOOGLE_HTTP, AiProviderMode.fromCode("google_http"))
         assertEquals(AiProviderMode.LOCAL_ONLY, AiProviderMode.fromCode("LOCAL"))
 
         assertEquals(LocalLlmBackendPreference.GPU, LocalLlmBackendPreference.fromCode(null))

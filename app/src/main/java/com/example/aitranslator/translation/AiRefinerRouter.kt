@@ -40,6 +40,7 @@ class AiRefinerRouter(
         val hasLocal = localRefiner?.hasReadyModelFile() == true
         return when (settings.aiProviderMode) {
             AiProviderMode.GEMINI_ONLY -> hasGemini
+            AiProviderMode.GOOGLE_HTTP -> false
             AiProviderMode.LOCAL_ONLY -> hasLocal
             AiProviderMode.AUTO -> hasGemini || hasLocal
         }
@@ -56,6 +57,7 @@ class AiRefinerRouter(
         val hasLocal = localRefiner?.hasReadyModelFile() == true
         return when (settings.aiProviderMode) {
             AiProviderMode.GEMINI_ONLY -> false
+            AiProviderMode.GOOGLE_HTTP -> false
             AiProviderMode.LOCAL_ONLY -> hasLocal
             AiProviderMode.AUTO -> hasLocal && !isGeminiEligibleInAuto()
         }
@@ -101,6 +103,11 @@ class AiRefinerRouter(
                     _activeBackend.value = ActiveAiBackend.GEMINI
                 }
                 res
+            }
+
+            AiProviderMode.GOOGLE_HTTP -> {
+                _activeBackend.value = ActiveAiBackend.NONE
+                AiRefineResult.Skipped
             }
 
             AiProviderMode.LOCAL_ONLY -> {

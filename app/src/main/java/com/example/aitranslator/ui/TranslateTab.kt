@@ -246,15 +246,18 @@ internal fun TranslateTab(
                             when (settings.aiProviderMode) {
                                 AiProviderMode.GEMINI_ONLY -> {
                                     val keyCount = settings.effectiveGeminiApiKeys.size
-                                    append("Gemini (${settings.geminiModel}) · $keyCount key · còn ${settings.totalAiRemainingToday} lượt")
+                                    append("Gemini (${settings.geminiModel}) · $keyCount key · đã dùng ${settings.aiCallsToday} lượt")
+                                }
+                                AiProviderMode.GOOGLE_HTTP -> {
+                                    append("Google Dịch (HTTP)")
                                 }
                                 AiProviderMode.LOCAL_ONLY -> {
                                     val status = if (isLocalModelReady) localModelLabel else "Chưa tải model"
                                     append("AI Local · $status")
                                 }
                                 AiProviderMode.AUTO -> {
-                                    val localState = if (isLocalModelReady) "Local sẵn sàng" else "Chưa tải Local"
-                                    append("Tự động · Gemini còn ${settings.totalAiRemainingToday} lượt → $localState")
+                                    val fallbackLabel = if (isLocalModelReady) "AI Local" else "Google HTTP"
+                                    append("Tự động · Gemini (${settings.aiCallsToday} lượt) → $fallbackLabel")
                                 }
                             }
                         }
