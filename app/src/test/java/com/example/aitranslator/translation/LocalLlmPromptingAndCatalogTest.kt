@@ -16,7 +16,7 @@ class LocalLlmPromptingAndCatalogTest {
     fun `LocalLlmModelCatalog exposes curated ungated litertlm presets and picks by RAM`() {
         val presets = LocalLlmModelCatalog.presets
         assertEquals(
-            listOf("gemma-4-e2b-it", "qwen3-4b-int4", "qwen3-1.7b-int4", "qwen2.5-1.5b-q8"),
+            listOf("gemma-4-e2b-it", "gemma-4-e4b-it", "qwen3-4b-int4", "qwen3-1.7b-int4", "qwen2.5-1.5b-q8"),
             presets.map { it.id }
         )
         assertEquals(presets.size, presets.map { it.fileName }.distinct().size)

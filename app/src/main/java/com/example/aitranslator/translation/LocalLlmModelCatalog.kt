@@ -29,12 +29,22 @@ object LocalLlmModelCatalog {
     val presets: List<LocalLlmModelPreset> = listOf(
         LocalLlmModelPreset(
             id = "gemma-4-e2b-it",
-            displayName = "Gemma 4 E2B (Tốt nhất)",
+            displayName = "Gemma 4 E2B (Nhanh nhất)",
             fileName = "gemma-4-E2B-it.litertlm",
             downloadUrl = "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm",
             expectedSizeBytes = 2_481_871_258L,
             minRecommendedRamGb = 10,
-            description = "Dịch thoại tiếng Việt mượt, giữ xưng hô tốt, chạy GPU/CPU (12GB+ RAM).",
+            description = "Dịch thoại tiếng Việt mượt, siêu nhanh (~0.8s GPU), mát máy (10–12GB+ RAM).",
+            isRecommendedForFlagship = true
+        ),
+        LocalLlmModelPreset(
+            id = "gemma-4-e4b-it",
+            displayName = "Gemma 4 E4B (Đỉnh · 12GB+ RAM)",
+            fileName = "gemma-4-E4B-it.litertlm",
+            downloadUrl = "https://huggingface.co/litert-community/gemma-4-E4B-it-litert-lm/resolve/main/gemma-4-E4B-it.litertlm",
+            expectedSizeBytes = 3_486_040_064L,
+            minRecommendedRamGb = 12,
+            description = "Gấp đôi tham số E2B (~3.25 GB), hiểu ngữ cảnh & sửa lỗi ASR tốt hơn, tối ưu GPU flagship.",
             isRecommendedForFlagship = true
         ),
         LocalLlmModelPreset(
