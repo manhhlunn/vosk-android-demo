@@ -1,0 +1,448 @@
+package com.example.aitranslator.translation
+
+import android.content.Context
+import android.net.Uri
+import android.os.StatFs
+import android.provider.OpenableColumns
+import android.util.Log
+import com.example.aitranslator.settings.SubtitleSettings
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Request
+import java.io.File
+import java.io.FileOutputStream
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+
+sealed class LocalModelDownloadState {
+    data object Idle : LocalModelDownloadState()
+    data class Downloading(
+        val modelId: String,
+        val downloadedBytes: Long,
+        val totalBytes: Long
+    ) : LocalModelDownloadState() {
+        val progressFraction: Float
+            get() = if (totalBytes > 0L) {
+                (downloadedBytes.toDouble() / totalBytes.toDouble()).toFloat().coerceIn(0f, 1f)
+            } else {
+                0f
+            }
+    }
+    data class Importing(val fileName: String) : LocalModelDownloadState()
+    data class Error(val modelId: String, val message: String) : LocalModelDownloadState()
+}
+
+class LocalModelManager internal constructor(context: Context) {
+    companion object {
+        private const val TAG = "AITranslator"
+        private const val MODELS_DIR_NAME = "local_models"
+        private const val SAFETY_FREE_SPACE_BYTES = 512L * 1024L * 1024L
+        private const val MIN_VALID_MODEL_BYTES = 10L * 1024L * 1024L
+        private const val PROGRESS_EMIT_INTERVAL_MS = 150L
+        private val UNSAFE_NAME_CHARS = Regex("[^A-Za-z0-9._-]")
+
+        @Volatile
+        private var instance: LocalModelManager? = null
+
+        fun getInstance(context: Context): LocalModelManager =
+            instance ?: synchronized(this) {
+                instance ?: LocalModelManager(context.applicationContext).also { instance = it }
+            }
+
+        internal fun sanitizeImportedFileName(rawName: String?): String? {
+            val base = rawName?.trim()?.substringAfterLast('/')?.substringAfterLast('\\').orEmpty()
+            if (base.isEmpty() || !base.lowercase(Locale.ROOT).endsWith(".litertlm")) {
+                return null
+            }
+            val sanitized = base.replace(UNSAFE_NAME_CHARS, "_")
+            return if (sanitized.lowercase(Locale.ROOT).endsWith(".litertlm")) {
+                "custom_$sanitized"
+            } else {
+                null
+            }
+        }
+    }
+
+    private val appContext = context.applicationContext
+    private val modelsDir = File(appContext.noBackupFilesDir, MODELS_DIR_NAME)
+    private val managerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val transferMutex = Mutex()
+
+    private val downloadClient = SharedHttpClient.base.newBuilder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .build()
+
+    private val activeCallRef = AtomicReference<Call?>(null)
+    private val activeTransferJobRef = AtomicReference<Job?>(null)
+
+    private val _downloadState = MutableStateFlow<LocalModelDownloadState>(LocalModelDownloadState.Idle)
+    val downloadState: StateFlow<LocalModelDownloadState> = _downloadState.asStateFlow()
+
+    private val _inventoryVersion = MutableStateFlow(0)
+    val inventoryVersion: StateFlow<Int> = _inventoryVersion.asStateFlow()
+
+    private val _lastNotice = MutableStateFlow<String?>(null)
+    val lastNotice: StateFlow<String?> = _lastNotice.asStateFlow()
+
+    fun presetFile(preset: LocalLlmModelPreset): File = File(modelsDir, preset.fileName)
+
+    fun isPresetDownloaded(preset: LocalLlmModelPreset): Boolean {
+        val file = presetFile(preset)
+        return file.isFile && file.length() >= MIN_VALID_MODEL_BYTES
+    }
+
+    fun installedSizeBytes(preset: LocalLlmModelPreset): Long {
+        val file = presetFile(preset)
+        return if (file.isFile) file.length() else 0L
+    }
+
+    fun listCustomModelFiles(): List<File> {
+        if (!modelsDir.isDirectory) return emptyList()
+        val presetNames = LocalLlmModelCatalog.presets.map { it.fileName }.toSet()
+        return modelsDir.listFiles()
+            ?.filter { file ->
+                file.isFile &&
+                    file.name.lowercase(Locale.ROOT).endsWith(".litertlm") &&
+                    file.name !in presetNames &&
+                    file.length() >= MIN_VALID_MODEL_BYTES
+            }
+            ?.sortedBy { it.name.lowercase(Locale.ROOT) }
+            ?: emptyList()
+    }
+
+    fun resolveActiveModelFile(settings: SubtitleSettings): File? {
+        if (settings.localLlmModelId == LocalLlmModelCatalog.CUSTOM_MODEL_ID) {
+            val path = settings.localLlmCustomModelPath.trim()
+            if (path.isEmpty()) return null
+            val customFile = File(path)
+            return if (customFile.isFile && customFile.length() >= MIN_VALID_MODEL_BYTES) customFile else null
+        }
+        val preset = LocalLlmModelCatalog.findById(settings.localLlmModelId) ?: return null
+        val file = presetFile(preset)
+        return if (file.isFile && file.length() >= MIN_VALID_MODEL_BYTES) file else null
+    }
+
+    fun resolveActiveModelLabel(settings: SubtitleSettings): String {
+        if (settings.localLlmModelId == LocalLlmModelCatalog.CUSTOM_MODEL_ID) {
+            val name = File(settings.localLlmCustomModelPath).name.ifBlank { "Model tùy chọn" }
+            return name
+        }
+        return LocalLlmModelCatalog.findById(settings.localLlmModelId)?.displayName
+            ?: settings.localLlmModelId
+    }
+
+    fun startDownloadPreset(preset: LocalLlmModelPreset) {
+        if (activeTransferJobRef.get()?.isActive == true) return
+        _lastNotice.value = null
+        val job = managerScope.launch {
+            val res = downloadPreset(preset)
+            _inventoryVersion.value += 1
+            res.onSuccess {
+                _lastNotice.value = "✓ Đã tải xong ${preset.displayName}."
+            }
+        }
+        activeTransferJobRef.set(job)
+        job.invokeOnCompletion { activeTransferJobRef.compareAndSet(job, null) }
+    }
+
+    fun startImportCustomModel(uri: Uri, onImported: (File) -> Unit = {}) {
+        if (activeTransferJobRef.get()?.isActive == true) return
+        _lastNotice.value = null
+        val job = managerScope.launch {
+            val res = importCustomModel(uri)
+            _inventoryVersion.value += 1
+            res.onSuccess { file ->
+                onImported(file)
+                _lastNotice.value = "✓ Đã nhập ${file.name}."
+            }
+        }
+        activeTransferJobRef.set(job)
+        job.invokeOnCompletion { activeTransferJobRef.compareAndSet(job, null) }
+    }
+
+    fun cancelActiveDownload() {
+        activeCallRef.getAndSet(null)?.cancel()
+        activeTransferJobRef.getAndSet(null)?.cancel()
+    }
+
+    suspend fun downloadPreset(preset: LocalLlmModelPreset): Result<File> = withContext(Dispatchers.IO) {
+        transferMutex.withLock {
+            if (!modelsDir.exists() && !modelsDir.mkdirs()) {
+                val msg = "Không tạo được thư mục lưu model local."
+                _downloadState.value = LocalModelDownloadState.Error(preset.id, msg)
+                return@withLock Result.failure(IllegalStateException(msg))
+            }
+
+            val targetFile = presetFile(preset)
+            if (isPresetDownloaded(preset)) {
+                _downloadState.value = LocalModelDownloadState.Idle
+                return@withLock Result.success(targetFile)
+            }
+
+            val partFile = File(modelsDir, "${preset.fileName}.part")
+            val existingBytes = if (partFile.isFile) partFile.length().coerceAtLeast(0L) else 0L
+
+            val availableBytes = availableStorageBytes()
+            val remainingEstimate = (preset.expectedSizeBytes - existingBytes).coerceAtLeast(0L)
+            if (availableBytes < remainingEstimate + SAFETY_FREE_SPACE_BYTES) {
+                val neededMb = (remainingEstimate + SAFETY_FREE_SPACE_BYTES) / (1024L * 1024L)
+                val availMb = availableBytes / (1024L * 1024L)
+                val msg = "Không đủ bộ nhớ trống (cần ~${neededMb} MB, hiện còn ${availMb} MB)."
+                _downloadState.value = LocalModelDownloadState.Error(preset.id, msg)
+                return@withLock Result.failure(IllegalStateException(msg))
+            }
+
+            val reqBuilder = Request.Builder().url(preset.downloadUrl)
+            if (existingBytes > 0L) {
+                reqBuilder.addHeader("Range", "bytes=$existingBytes-")
+            }
+            val call = downloadClient.newCall(reqBuilder.build())
+            activeCallRef.set(call)
+            val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                if (cause != null) call.cancel()
+            }
+            _downloadState.value = LocalModelDownloadState.Downloading(
+                modelId = preset.id,
+                downloadedBytes = existingBytes,
+                totalBytes = preset.expectedSizeBytes
+            )
+
+            try {
+                call.execute().use { response ->
+                    if (response.code == 416) {
+                        partFile.delete()
+                        val msg = "File tải dở không khớp, hãy bấm Tải lại."
+                        _downloadState.value = LocalModelDownloadState.Error(preset.id, msg)
+                        return@withLock Result.failure(IllegalStateException(msg))
+                    }
+                    if (!response.isSuccessful && response.code != 206) {
+                        val msg = "Lỗi tải model (HTTP ${response.code})."
+                        _downloadState.value = LocalModelDownloadState.Error(preset.id, msg)
+                        return@withLock Result.failure(IllegalStateException(msg))
+                    }
+
+                    val isResuming = response.code == 206 && existingBytes > 0L
+                    val startOffset = if (isResuming) existingBytes else 0L
+                    val contentLength = response.body.contentLength()
+                    val totalBytes = when {
+                        contentLength > 0L -> startOffset + contentLength
+                        else -> preset.expectedSizeBytes
+                    }
+
+                    val buffer = ByteArray(64 * 1024)
+                    var downloaded = startOffset
+                    var lastEmitAt = 0L
+
+                    response.body.byteStream().use { input ->
+                        FileOutputStream(partFile, isResuming).use { output ->
+                            while (true) {
+                                currentCoroutineContext().ensureActive()
+                                val read = input.read(buffer)
+                                if (read < 0) break
+                                output.write(buffer, 0, read)
+                                downloaded += read
+                                val now = System.currentTimeMillis()
+                                if (now - lastEmitAt >= PROGRESS_EMIT_INTERVAL_MS || downloaded >= totalBytes) {
+                                    lastEmitAt = now
+                                    _downloadState.value = LocalModelDownloadState.Downloading(
+                                        modelId = preset.id,
+                                        downloadedBytes = downloaded,
+                                        totalBytes = totalBytes
+                                    )
+                                }
+                            }
+                            output.flush()
+                        }
+                    }
+
+                    val minAcceptable = if (contentLength > 0L) {
+                        totalBytes
+                    } else {
+                        (preset.expectedSizeBytes * 9L) / 10L
+                    }
+                    if (partFile.length() < minAcceptable) {
+                        val msg = "File tải về chưa đủ dung lượng (${partFile.length() / (1024 * 1024)} MB). Hãy thử tải tiếp."
+                        _downloadState.value = LocalModelDownloadState.Error(preset.id, msg)
+                        return@withLock Result.failure(IllegalStateException(msg))
+                    }
+
+                    if (targetFile.exists()) targetFile.delete()
+                    if (!partFile.renameTo(targetFile)) {
+                        partFile.copyTo(targetFile, overwrite = true)
+                        partFile.delete()
+                    }
+                    _downloadState.value = LocalModelDownloadState.Idle
+                    Result.success(targetFile)
+                }
+            } catch (e: CancellationException) {
+                _downloadState.value = LocalModelDownloadState.Idle
+                throw e
+            } catch (e: Exception) {
+                if (call.isCanceled()) {
+                    _downloadState.value = LocalModelDownloadState.Idle
+                    return@withLock Result.failure(CancellationException("Đã hủy tải model"))
+                }
+                val msg = "Lỗi tải model: ${e.message ?: "Không xác định"}"
+                Log.w(TAG, "Download preset ${preset.id} failed: $msg")
+                _downloadState.value = LocalModelDownloadState.Error(preset.id, msg)
+                Result.failure(e)
+            } finally {
+                cancelHandle?.dispose()
+                activeCallRef.compareAndSet(call, null)
+            }
+        }
+    }
+
+    suspend fun importCustomModel(uri: Uri): Result<File> = withContext(Dispatchers.IO) {
+        transferMutex.withLock {
+            if (!modelsDir.exists() && !modelsDir.mkdirs()) {
+                val msg = "Không tạo được thư mục lưu model local."
+                _downloadState.value = LocalModelDownloadState.Error(LocalLlmModelCatalog.CUSTOM_MODEL_ID, msg)
+                return@withLock Result.failure(IllegalStateException(msg))
+            }
+
+            val (displayName, reportedSize) = queryNameAndSize(uri)
+            val safeName = sanitizeImportedFileName(displayName)
+            if (safeName == null) {
+                val msg = "Chỉ hỗ trợ file định dạng .litertlm (file chọn: ${displayName ?: "không rõ"})."
+                _downloadState.value = LocalModelDownloadState.Error(LocalLlmModelCatalog.CUSTOM_MODEL_ID, msg)
+                return@withLock Result.failure(IllegalArgumentException(msg))
+            }
+
+            if (reportedSize > 0L) {
+                val availableBytes = availableStorageBytes()
+                if (availableBytes < reportedSize + SAFETY_FREE_SPACE_BYTES) {
+                    val neededMb = (reportedSize + SAFETY_FREE_SPACE_BYTES) / (1024L * 1024L)
+                    val availMb = availableBytes / (1024L * 1024L)
+                    val msg = "Không đủ bộ nhớ trống để nhập file (cần ~${neededMb} MB, còn ${availMb} MB)."
+                    _downloadState.value = LocalModelDownloadState.Error(LocalLlmModelCatalog.CUSTOM_MODEL_ID, msg)
+                    return@withLock Result.failure(IllegalStateException(msg))
+                }
+            }
+
+            val targetFile = File(modelsDir, safeName)
+            val partFile = File(modelsDir, "$safeName.part")
+            _downloadState.value = LocalModelDownloadState.Importing(displayName ?: safeName)
+
+            try {
+                val input = appContext.contentResolver.openInputStream(uri)
+                    ?: throw IllegalStateException("Không đọc được file đã chọn.")
+                input.use { stream ->
+                    FileOutputStream(partFile, false).use { out ->
+                        val buffer = ByteArray(64 * 1024)
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val read = stream.read(buffer)
+                            if (read < 0) break
+                            out.write(buffer, 0, read)
+                        }
+                        out.flush()
+                    }
+                }
+                if (partFile.length() < MIN_VALID_MODEL_BYTES) {
+                    partFile.delete()
+                    val msg = "File .litertlm quá nhỏ hoặc bị hỏng."
+                    _downloadState.value = LocalModelDownloadState.Error(LocalLlmModelCatalog.CUSTOM_MODEL_ID, msg)
+                    return@withLock Result.failure(IllegalArgumentException(msg))
+                }
+                if (targetFile.exists()) targetFile.delete()
+                if (!partFile.renameTo(targetFile)) {
+                    partFile.copyTo(targetFile, overwrite = true)
+                    partFile.delete()
+                }
+                _downloadState.value = LocalModelDownloadState.Idle
+                Result.success(targetFile)
+            } catch (e: CancellationException) {
+                partFile.delete()
+                _downloadState.value = LocalModelDownloadState.Idle
+                throw e
+            } catch (e: Exception) {
+                partFile.delete()
+                val msg = "Lỗi nhập file model: ${e.message ?: "Không xác định"}"
+                Log.w(TAG, msg, e)
+                _downloadState.value = LocalModelDownloadState.Error(LocalLlmModelCatalog.CUSTOM_MODEL_ID, msg)
+                Result.failure(e)
+            }
+        }
+    }
+
+    fun deletePreset(preset: LocalLlmModelPreset): Boolean {
+        val partFile = File(modelsDir, "${preset.fileName}.part")
+        if (partFile.exists()) partFile.delete()
+        val target = presetFile(preset)
+        val ok = !target.exists() || target.delete()
+        _inventoryVersion.value += 1
+        return ok
+    }
+
+    fun deleteCustomModel(path: String): Boolean {
+        val file = File(path)
+        if (!file.exists()) return true
+        val canonicalDir = runCatching { modelsDir.canonicalPath }.getOrNull() ?: return false
+        val canonicalFile = runCatching { file.canonicalPath }.getOrNull() ?: return false
+        if (!canonicalFile.startsWith(canonicalDir + File.separator)) return false
+        val ok = file.delete()
+        _inventoryVersion.value += 1
+        return ok
+    }
+
+    fun clearError() {
+        if (_downloadState.value is LocalModelDownloadState.Error) {
+            _downloadState.value = LocalModelDownloadState.Idle
+        }
+    }
+
+    fun clearNotice() {
+        _lastNotice.value = null
+    }
+
+    private fun queryNameAndSize(uri: Uri): Pair<String?, Long> {
+        return try {
+            appContext.contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    val name = if (nameIdx >= 0) cursor.getString(nameIdx) else null
+                    val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx) else -1L
+                    name to size
+                } else {
+                    null to -1L
+                }
+            } ?: (uri.lastPathSegment to -1L)
+        } catch (_: Exception) {
+            uri.lastPathSegment to -1L
+        }
+    }
+
+    private fun availableStorageBytes(): Long {
+        return try {
+            val baseDir = if (modelsDir.exists()) modelsDir else appContext.noBackupFilesDir
+            StatFs(baseDir.absolutePath).availableBytes
+        } catch (_: Exception) {
+            Long.MAX_VALUE
+        }
+    }
+}

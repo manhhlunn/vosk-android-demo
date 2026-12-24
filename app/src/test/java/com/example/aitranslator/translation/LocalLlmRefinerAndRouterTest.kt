@@ -1,0 +1,537 @@
+package com.example.aitranslator.translation
+
+import com.example.aitranslator.settings.AiProviderMode
+import com.example.aitranslator.settings.AiSpeedProfile
+import com.example.aitranslator.settings.LocalLlmBackendPreference
+import com.example.aitranslator.settings.MovieGenre
+import com.example.aitranslator.settings.SettingsRepository
+import com.example.aitranslator.settings.SourceLanguage
+import com.example.aitranslator.settings.SubtitleSettings
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+private class FakeLocalLlmEngineAdapter(
+    private val supported: Boolean = true,
+    private val loadAction: suspend (String, LocalLlmBackendPreference) -> LoadedBackendInfo = { _, pref ->
+        LoadedBackendInfo(backendName = if (pref == LocalLlmBackendPreference.GPU) "GPU" else "CPU")
+    },
+    private val generateAction: suspend (String, String, Int, Long) -> String = { _, _, _, _ ->
+        "[0] Cậu ổn chứ?"
+    }
+) : LocalLlmEngineAdapter {
+    var loadCalls = 0
+    var generateCalls = 0
+    var cancelCalls = 0
+    var unloadCalls = 0
+    var closeCalls = 0
+    var lastSystemInstruction = ""
+    var lastUserPrompt = ""
+    var lastMaxOutputTokens = 0
+
+    override fun isDeviceSupported(): Boolean = supported
+
+    override fun cancelActiveGeneration() {
+        cancelCalls++
+    }
+
+    override suspend fun ensureLoaded(
+        modelPath: String,
+        preferredBackend: LocalLlmBackendPreference
+    ): LoadedBackendInfo {
+        loadCalls++
+        return loadAction(modelPath, preferredBackend)
+    }
+
+    override suspend fun generate(
+        systemInstruction: String,
+        userPrompt: String,
+        maxOutputTokens: Int,
+        timeoutMs: Long
+    ): String {
+        generateCalls++
+        lastSystemInstruction = systemInstruction
+        lastUserPrompt = userPrompt
+        lastMaxOutputTokens = maxOutputTokens
+        return generateAction(systemInstruction, userPrompt, maxOutputTokens, timeoutMs)
+    }
+
+    override suspend fun unload() {
+        unloadCalls++
+    }
+
+    override fun close() {
+        closeCalls++
+    }
+}
+
+class LocalLlmRefinerAndRouterTest {
+
+    @Before
+    fun setUp() {
+        SettingsRepository.resetForTest(
+            SubtitleSettings(
+                aiRefineEnabled = true,
+                aiProviderModeCode = AiProviderMode.LOCAL_ONLY.code,
+                movieGenreCode = MovieGenre.CASUAL.code,
+                movieContextNote = "Walter và Jesse xưng ông/cậu",
+                localLlmBackendCode = LocalLlmBackendPreference.GPU.code
+            ),
+            quotaDate = "2026-12-23"
+        )
+    }
+
+    @After
+    fun tearDown() {
+        SettingsRepository.resetForTest()
+    }
+
+    @Test
+    fun `LocalLlmRefiner loads lazily on first refine and tags output as LOCAL_AI`() = runTest {
+        val fakeAdapter = FakeLocalLlmEngineAdapter(
+            generateAction = { _, _, _, _ -> "[0] Cậu đang làm gì thế?" }
+        )
+        val refiner = LocalLlmRefiner(
+            engineAdapter = fakeAdapter,
+            activeModelPathProvider = { "/mock/gemma-4-E2B-it.litertlm" },
+            activeModelLabelProvider = { "Gemma 4 E2B" }
+        )
+
+        assertEquals(0, fakeAdapter.loadCalls)
+        assertTrue(refiner.runtimeStatus.value is LocalLlmRuntimeStatus.Unloaded)
+
+        val result = refiner.refineDialogueBatch(
+            context = listOf(AiContextPair("Hey Jesse.", "Này Jesse.")),
+            targets = listOf(AiTargetItem(0, "What are you doing?", "Bạn đang làm gì?")),
+            sourceLanguage = SourceLanguage.ENGLISH
+        )
+
+        assertTrue(result is AiRefineResult.Success)
+        val success = result as AiRefineResult.Success
+        assertEquals("Cậu đang làm gì thế?", success.translations[0])
+        assertEquals("LOCAL_AI", success.engineTag)
+        assertEquals(1, fakeAdapter.loadCalls)
+        assertEquals(1, fakeAdapter.generateCalls)
+        assertTrue(fakeAdapter.lastUserPrompt.contains("Walter và Jesse"))
+        assertEquals(72, fakeAdapter.lastMaxOutputTokens)
+        assertEquals(
+            LocalLlmRuntimeStatus.Ready(modelName = "Gemma 4 E2B", backendName = "GPU"),
+            refiner.runtimeStatus.value
+        )
+        refiner.close()
+    }
+
+    @Test
+    fun `LocalLlmRefiner guards unsupported 32-bit device and UnsatisfiedLinkError cleanly`() = runTest {
+        val unsupportedAdapter = FakeLocalLlmEngineAdapter(supported = false)
+        val refiner1 = LocalLlmRefiner(
+            engineAdapter = unsupportedAdapter,
+            activeModelPathProvider = { "/mock/model.litertlm" },
+            activeModelLabelProvider = { "Model" }
+        )
+        assertFalse(refiner1.hasReadyModelFile())
+        val r1 = refiner1.refineDialogueBatch(
+            context = emptyList(),
+            targets = listOf(AiTargetItem(0, "Wait for me!", "Chờ tôi!")),
+            sourceLanguage = SourceLanguage.ENGLISH
+        )
+        assertEquals(AiRefineResult.Skipped, r1)
+        assertEquals(0, unsupportedAdapter.loadCalls)
+        assertEquals(LocalLlmRuntimeStatus.UnsupportedDevice, refiner1.runtimeStatus.value)
+
+        val missingSoAdapter = FakeLocalLlmEngineAdapter(
+            supported = true,
+            loadAction = { _, _ -> throw UnsatisfiedLinkError("liblitertlm_jni.so not found") }
+        )
+        val refiner2 = LocalLlmRefiner(
+            engineAdapter = missingSoAdapter,
+            activeModelPathProvider = { "/mock/model.litertlm" },
+            activeModelLabelProvider = { "Model" }
+        )
+        val r2 = refiner2.refineDialogueBatch(
+            context = emptyList(),
+            targets = listOf(AiTargetItem(0, "Wait for me!", "Chờ tôi!")),
+            sourceLanguage = SourceLanguage.ENGLISH
+        )
+        assertEquals(AiRefineResult.Skipped, r2)
+        assertEquals(LocalLlmRuntimeStatus.UnsupportedDevice, refiner2.runtimeStatus.value)
+    }
+
+    @Test
+    fun `LocalLlmRefiner returns Skipped when model file is missing and handles timeout or double close safely`() = runTest {
+        val missingFileRefiner = LocalLlmRefiner(
+            engineAdapter = FakeLocalLlmEngineAdapter(),
+            activeModelPathProvider = { null },
+            activeModelLabelProvider = { "Gemma 4 E2B" }
+        )
+        assertEquals(
+            AiRefineResult.Skipped,
+            missingFileRefiner.refineDialogueBatch(
+                context = emptyList(),
+                targets = listOf(AiTargetItem(0, "Run!", "Chạy đi!")),
+                sourceLanguage = SourceLanguage.ENGLISH
+            )
+        )
+        assertEquals(LocalLlmRuntimeStatus.NotDownloaded, missingFileRefiner.runtimeStatus.value)
+
+        val slowAdapter = FakeLocalLlmEngineAdapter(
+            generateAction = { _, _, _, timeoutMs ->
+                withTimeout(timeoutMs) {
+                    delay(1_000L)
+                    "[0] Quá trễ"
+                }
+            }
+        )
+        val timeoutRefiner = LocalLlmRefiner(
+            engineAdapter = slowAdapter,
+            activeModelPathProvider = { "/mock/model.litertlm" },
+            activeModelLabelProvider = { "Model" },
+            inferenceTimeoutMs = 50L
+        )
+        val result = timeoutRefiner.refineDialogueBatch(
+            context = emptyList(),
+            targets = listOf(AiTargetItem(0, "Watch out!", "Coi chừng!")),
+            sourceLanguage = SourceLanguage.ENGLISH
+        )
+        assertEquals(AiRefineResult.TransientFailure, result)
+
+        timeoutRefiner.unload()
+        timeoutRefiner.unload()
+        timeoutRefiner.close()
+        timeoutRefiner.close()
+        assertEquals(1, slowAdapter.closeCalls)
+    }
+
+    @Test
+    fun `AiRefinerRouter in GEMINI_ONLY uses Gemini exclusively and never invokes Local AI`() = runTest {
+        val key = "AIzaGeminiOnly001"
+        SettingsRepository.resetForTest(
+            SubtitleSettings(
+                aiRefineEnabled = true,
+                aiProviderModeCode = AiProviderMode.GEMINI_ONLY.code,
+                aiSpeedCode = AiSpeedProfile.FAST.code,
+                geminiApiKey = key,
+                geminiApiKeys = listOf(key),
+                aiDailyLimit = 5
+            ),
+            quotaDate = "2026-12-23"
+        )
+        val gemini = GeminiRefiner(
+            executeHttpOverride = { _, _, _ ->
+                GeminiHttpResponse(429, """{"error":{"message":"Quota exceeded"}}""", "60")
+            }
+        )
+        val fakeAdapter = FakeLocalLlmEngineAdapter()
+        val local = LocalLlmRefiner(
+            engineAdapter = fakeAdapter,
+            activeModelPathProvider = { "/mock/model.litertlm" }
+        )
+        val router = AiRefinerRouter(geminiRefiner = gemini, localRefiner = local)
+
+        val cfg = router.effectiveBatchConfig()
+        assertEquals(4, cfg.batchSize)
+        assertEquals(8, cfg.contextWindow)
+        assertEquals(AiSpeedProfile.FAST.minBatchWaitMs, cfg.minBatchWaitMs)
+
+        val result = router.refineDialogueBatch(
+            context = emptyList(),
+            targets = listOf(AiTargetItem(0, "Hold on!", "Chờ chút!")),
+            sourceLanguage = SourceLanguage.ENGLISH
+        )
+        assertEquals(AiRefineResult.RateLimited, result)
+        assertEquals(0, fakeAdapter.loadCalls)
+        assertEquals(0, fakeAdapter.generateCalls)
+        router.close()
+    }
+
+    @Test
+    fun `AiRefinerRouter in LOCAL_ONLY works without Gemini keys and uses fast local batch config`() = runTest {
+        SettingsRepository.resetForTest(
+            SubtitleSettings(
+                aiRefineEnabled = true,
+                aiProviderModeCode = AiProviderMode.LOCAL_ONLY.code,
+                geminiApiKey = "",
+                geminiApiKeys = emptyList()
+            ),
+            quotaDate = "2026-12-23"
+        )
+        var geminiCalled = false
+        val gemini = GeminiRefiner(
+            executeHttpOverride = { _, _, _ ->
+                geminiCalled = true
+                GeminiHttpResponse(200, "{}", null)
+            }
+        )
+        val fakeAdapter = FakeLocalLlmEngineAdapter(
+            generateAction = { _, _, _, _ -> "[0] Đứng yên đó!" }
+        )
+        val local = LocalLlmRefiner(
+            engineAdapter = fakeAdapter,
+            activeModelPathProvider = { "/mock/gemma-4-E2B-it.litertlm" },
+            activeModelLabelProvider = { "Gemma 4 E2B" }
+        )
+        val router = AiRefinerRouter(geminiRefiner = gemini, localRefiner = local)
+
+        assertTrue(router.isRefineAvailable())
+        assertEquals(0L, router.cooldownRemainingMs())
+        val cfg = router.effectiveBatchConfig()
+        assertEquals(150L, cfg.minBatchWaitMs)
+        assertEquals(50L, cfg.fastBatchWaitMs)
+        assertEquals(2, cfg.batchSize)
+        assertEquals(6, cfg.contextWindow)
+
+        val result = router.refineDialogueBatch(
+            context = emptyList(),
+            targets = listOf(AiTargetItem(0, "Don't move!", "Đừng cử động!")),
+            sourceLanguage = SourceLanguage.ENGLISH
+        )
+        assertTrue(result is AiRefineResult.Success)
+        assertEquals("Đứng yên đó!", (result as AiRefineResult.Success).translations[0])
+        assertEquals("LOCAL_AI", result.engineTag)
+        assertFalse(geminiCalled)
+        assertEquals(ActiveAiBackend.LOCAL_READY, router.activeBackend.value)
+        router.close()
+    }
+
+    @Test
+    fun `AiRefinerRouter in AUTO stays on Gemini when healthy and fails over to Local on 429 on the same batch`() = runTest {
+        val key = "AIzaAutoKey000001"
+        SettingsRepository.resetForTest(
+            SubtitleSettings(
+                aiRefineEnabled = true,
+                aiProviderModeCode = AiProviderMode.AUTO.code,
+                aiSpeedCode = AiSpeedProfile.FAST.code,
+                geminiApiKey = key,
+                geminiApiKeys = listOf(key),
+                aiDailyLimit = 5
+            ),
+            quotaDate = "2026-12-23"
+        )
+        var httpCall = 0
+        val gemini = GeminiRefiner(
+            executeHttpOverride = { _, _, _ ->
+                httpCall++
+                if (httpCall == 1) {
+                    GeminiHttpResponse(
+                        200,
+                        """{"candidates":[{"content":{"parts":[{"text":"[0] Này anh bạn!"}]}}]}""",
+                        null
+                    )
+                } else {
+                    GeminiHttpResponse(429, """{"error":{"message":"Quota exceeded"}}""", "90")
+                }
+            }
+        )
+        val fakeAdapter = FakeLocalLlmEngineAdapter(
+            generateAction = { _, _, _, _ -> "[0] Chạy mau lên!" }
+        )
+        val local = LocalLlmRefiner(
+            engineAdapter = fakeAdapter,
+            activeModelPathProvider = { "/mock/gemma-4-E2B-it.litertlm" }
+        )
+        val router = AiRefinerRouter(geminiRefiner = gemini, localRefiner = local)
+
+        // Lượt 1: Gemini khỏe -> KHÔNG nạp AI Local
+        val r1 = router.refineDialogueBatch(
+            context = emptyList(),
+            targets = listOf(AiTargetItem(0, "Hey buddy!", "Này bạn!")),
+            sourceLanguage = SourceLanguage.ENGLISH
+        )
+        assertTrue(r1 is AiRefineResult.Success)
+        assertEquals("GEMINI_AI", (r1 as AiRefineResult.Success).engineTag)
+        assertEquals(0, fakeAdapter.loadCalls)
+        assertEquals(ActiveAiBackend.GEMINI, router.activeBackend.value)
+
+        // Chờ qua pacing cooldown của Gemini (simulate bằng cách dùng router mới với Gemini trả 429 ngay)
+        val gemini429 = GeminiRefiner(
+            executeHttpOverride = { _, _, _ ->
+                GeminiHttpResponse(429, """{"error":{"message":"Quota exceeded"}}""", "90")
+            }
+        )
+        val router2 = AiRefinerRouter(geminiRefiner = gemini429, localRefiner = local)
+        val r2 = router2.refineDialogueBatch(
+            context = listOf(AiContextPair("Hey buddy!", "Này anh bạn!")),
+            targets = listOf(AiTargetItem(0, "Run fast!", "Chạy nhanh!")),
+            sourceLanguage = SourceLanguage.ENGLISH
+        )
+        assertTrue(r2 is AiRefineResult.Success)
+        assertEquals("Chạy mau lên!", (r2 as AiRefineResult.Success).translations[0])
+        assertEquals("LOCAL_AI", r2.engineTag)
+        assertEquals(1, fakeAdapter.loadCalls)
+        assertEquals(ActiveAiBackend.LOCAL_FALLBACK, router2.activeBackend.value)
+        assertEquals(0L, router2.cooldownRemainingMs())
+        assertEquals(2, router2.effectiveBatchConfig().batchSize)
+        router.close()
+        router2.close()
+    }
+
+    @Test
+    fun `AiRefinerRouter in AUTO without downloaded local model returns Gemini RateLimited cleanly`() = runTest {
+        val key = "AIzaAutoNoLocal01"
+        SettingsRepository.resetForTest(
+            SubtitleSettings(
+                aiRefineEnabled = true,
+                aiProviderModeCode = AiProviderMode.AUTO.code,
+                geminiApiKey = key,
+                geminiApiKeys = listOf(key),
+                aiDailyLimit = 5
+            ),
+            quotaDate = "2026-12-23"
+        )
+        val gemini = GeminiRefiner(
+            executeHttpOverride = { _, _, _ ->
+                GeminiHttpResponse(429, """{"error":{"message":"Rate limit"}}""", "60")
+            }
+        )
+        val localWithoutModel = LocalLlmRefiner(
+            engineAdapter = FakeLocalLlmEngineAdapter(),
+            activeModelPathProvider = { null }
+        )
+        val router = AiRefinerRouter(geminiRefiner = gemini, localRefiner = localWithoutModel)
+
+        val result = router.refineDialogueBatch(
+            context = emptyList(),
+            targets = listOf(AiTargetItem(0, "Wait for me!", "Chờ tôi!")),
+            sourceLanguage = SourceLanguage.ENGLISH
+        )
+        assertEquals(AiRefineResult.RateLimited, result)
+        assertTrue(router.cooldownRemainingMs() > 0L)
+        router.close()
+    }
+
+    @Test
+    fun `LocalLlmRefiner latches unsupported device after LinkageError so second call never retries JNI`() = runTest {
+        var attempts = 0
+        val brokenJniAdapter = FakeLocalLlmEngineAdapter(
+            supported = true,
+            loadAction = { _, _ ->
+                attempts++
+                if (attempts == 1) {
+                    throw UnsatisfiedLinkError("liblitertlm_jni.so missing")
+                } else {
+                    throw NoClassDefFoundError("Could not initialize class LiteRtLmJni")
+                }
+            }
+        )
+        val refiner = LocalLlmRefiner(
+            engineAdapter = brokenJniAdapter,
+            activeModelPathProvider = { "/mock/model.litertlm" }
+        )
+        assertTrue(refiner.hasReadyModelFile())
+
+        val first = refiner.refineDialogueBatch(
+            context = emptyList(),
+            targets = listOf(AiTargetItem(0, "Wait!", "Chờ!")),
+            sourceLanguage = SourceLanguage.ENGLISH
+        )
+        assertEquals(AiRefineResult.Skipped, first)
+        assertEquals(LocalLlmRuntimeStatus.UnsupportedDevice, refiner.runtimeStatus.value)
+        assertFalse(refiner.hasReadyModelFile())
+
+        val second = refiner.refineDialogueBatch(
+            context = emptyList(),
+            targets = listOf(AiTargetItem(0, "Wait again!", "Chờ nữa!")),
+            sourceLanguage = SourceLanguage.ENGLISH
+        )
+        assertEquals(AiRefineResult.Skipped, second)
+        assertEquals(1, attempts)
+    }
+
+    @Test
+    fun `LocalLlmRefiner testTranslateSample catches timeout as Result failure instead of rethrowing`() = runTest {
+        val slowAdapter = FakeLocalLlmEngineAdapter(
+            generateAction = { _, _, _, timeoutMs ->
+                withTimeout(timeoutMs) {
+                    delay(60_000L)
+                    "[0] Quá chậm"
+                }
+            }
+        )
+        val refiner = LocalLlmRefiner(
+            engineAdapter = slowAdapter,
+            activeModelPathProvider = { "/mock/model.litertlm" },
+            inferenceTimeoutMs = 50L
+        )
+        val sampleResult = refiner.testTranslateSample(
+            sourceText = "Run now!",
+            draftVietnamese = "Chạy ngay!",
+            sourceLanguage = SourceLanguage.ENGLISH
+        )
+        assertTrue(sampleResult.isFailure)
+        refiner.close()
+    }
+
+    @Test
+    fun `AiRefinerRouter in AUTO enters fast local backoff across consecutive batches when Gemini is offline`() = runTest {
+        val key = "AIzaOfflineKey001"
+        SettingsRepository.resetForTest(
+            SubtitleSettings(
+                aiRefineEnabled = true,
+                aiProviderModeCode = AiProviderMode.AUTO.code,
+                aiSpeedCode = AiSpeedProfile.BALANCED.code,
+                geminiApiKey = key,
+                geminiApiKeys = listOf(key),
+                aiDailyLimit = 5
+            ),
+            quotaDate = "2026-12-23"
+        )
+        var geminiHttpCalls = 0
+        val offlineGemini = GeminiRefiner(
+            executeHttpOverride = { _, _, _ ->
+                geminiHttpCalls++
+                throw java.io.IOException("Unable to resolve host")
+            }
+        )
+        val fakeAdapter = FakeLocalLlmEngineAdapter(
+            generateAction = { _, _, _, _ -> "[0] Chạy đi em!" }
+        )
+        val local = LocalLlmRefiner(
+            engineAdapter = fakeAdapter,
+            activeModelPathProvider = { "/mock/gemma-4-E2B-it.litertlm" }
+        )
+        val router = AiRefinerRouter(geminiRefiner = offlineGemini, localRefiner = local)
+
+        // Batch 1: Gemini offline -> fallback ngay sang AI Local
+        val r1 = router.refineDialogueBatch(
+            context = emptyList(),
+            targets = listOf(AiTargetItem(0, "Run!", "Chạy!")),
+            sourceLanguage = SourceLanguage.ENGLISH
+        )
+        assertTrue(r1 is AiRefineResult.Success)
+        assertEquals(1, geminiHttpCalls)
+        assertEquals(ActiveAiBackend.LOCAL_FALLBACK, router.activeBackend.value)
+
+        // Batch 2 ngay sau đó: phải giữ local fast pacing (cooldown=0, batchSize=2) và KHÔNG gọi lại mạng chết
+        assertEquals(0L, router.cooldownRemainingMs())
+        assertEquals(2, router.effectiveBatchConfig().batchSize)
+        assertEquals(150L, router.effectiveBatchConfig().minBatchWaitMs)
+
+        val r2 = router.refineDialogueBatch(
+            context = emptyList(),
+            targets = listOf(AiTargetItem(0, "Hurry up!", "Nhanh lên!")),
+            sourceLanguage = SourceLanguage.ENGLISH
+        )
+        assertTrue(r2 is AiRefineResult.Success)
+        assertEquals(1, geminiHttpCalls)
+        router.close()
+    }
+
+    @Test
+    fun `LocalLlmRefiner unload invokes cancelActiveGeneration immediately before unloading`() = runTest {
+        val adapter = FakeLocalLlmEngineAdapter()
+        val refiner = LocalLlmRefiner(
+            engineAdapter = adapter,
+            activeModelPathProvider = { "/mock/model.litertlm" }
+        )
+        refiner.unload()
+        assertEquals(1, adapter.cancelCalls)
+        assertEquals(1, adapter.unloadCalls)
+        refiner.close()
+    }
+}

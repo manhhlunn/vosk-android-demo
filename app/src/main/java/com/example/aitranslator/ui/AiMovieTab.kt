@@ -1,0 +1,816 @@
+package com.example.aitranslator.ui
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExposedDropdownMenuAnchorType
+import androidx.compose.material3.ExposedDropdownMenuBox
+import androidx.compose.material3.ExposedDropdownMenuDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.aitranslator.settings.AiProviderMode
+import com.example.aitranslator.settings.AiSpeedProfile
+import com.example.aitranslator.settings.MovieGenre
+import com.example.aitranslator.settings.SettingsRepository
+import com.example.aitranslator.settings.SubtitleSettings
+import com.example.aitranslator.translation.GeminiKeyProbeStatus
+import com.example.aitranslator.translation.GeminiKeyQuotaReport
+import com.example.aitranslator.translation.GeminiModelFetcher
+import com.example.aitranslator.translation.GeminiModelRecommendation
+import com.example.aitranslator.translation.LocalLlmModelPreset
+import com.example.aitranslator.translation.LocalModelDownloadState
+import com.example.aitranslator.translation.LocalModelManager
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun AiMovieTab(
+    settings: SubtitleSettings,
+    isServiceRunning: Boolean,
+    isFetchingGeminiModels: Boolean,
+    geminiModelStatus: String?,
+    isCheckingQuota: Boolean,
+    quotaReportsByFingerprint: Map<String, GeminiKeyQuotaReport>,
+    quotaCheckSummary: String?,
+    localModelManager: LocalModelManager,
+    localModelInventoryVersion: Int,
+    localDownloadState: LocalModelDownloadState,
+    isTestingLocalModel: Boolean,
+    localTestStatus: String?,
+    onFetchGeminiModels: () -> Unit,
+    onCheckQuota: () -> Unit,
+    onOpenAiStudioRateLimits: () -> Unit,
+    onDownloadLocalPreset: (LocalLlmModelPreset) -> Unit,
+    onCancelLocalDownload: () -> Unit,
+    onImportLocalModel: () -> Unit,
+    onDeleteActiveLocalModel: () -> Unit,
+    onTestLocalModel: () -> Unit
+) {
+    var genreMenuExpanded by remember { mutableStateOf(false) }
+    var geminiModelMenuExpanded by remember { mutableStateOf(false) }
+    var newApiKeyInput by remember { mutableStateOf("") }
+    var showNewApiKey by remember { mutableStateOf(false) }
+    var keyActionNotice by remember { mutableStateOf<String?>(null) }
+
+    val selectedGenre = settings.movieGenre
+    val apiKeys = settings.effectiveGeminiApiKeys
+    val isLocalModelReady = remember(
+        localModelInventoryVersion,
+        settings.localLlmModelId,
+        settings.localLlmCustomModelPath
+    ) {
+        localModelManager.resolveActiveModelFile(settings) != null
+    }
+    val providerMode = settings.aiProviderMode
+    val showGeminiControls = providerMode == AiProviderMode.GEMINI_ONLY || providerMode == AiProviderMode.AUTO
+    val showLocalControls = providerMode == AiProviderMode.LOCAL_ONLY || providerMode == AiProviderMode.AUTO
+    val selectableGeminiModels = remember(settings.cachedGeminiModels, settings.geminiModel) {
+        (listOf(settings.geminiModel) + settings.cachedGeminiModels)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+    }
+    val selectedModelRec = remember(settings.geminiModel) {
+        GeminiModelFetcher.recommendModel(settings.geminiModel)
+    }
+    val suggestedBestModel = remember(selectableGeminiModels) {
+        GeminiModelFetcher.pickBestSubtitleModel(selectableGeminiModels)
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(1.dp, Color(0xFFE0E0E0)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(14.dp)
+            ) {
+                SectionTitle("Phim & Ngữ cảnh hội thoại")
+
+                SettingSwitchRow(
+                    title = "Chế độ Phim / Hội thoại",
+                    subtitle = "Chống nháy nháp, từ điển khẩu ngữ phim, tự ẩn khi im lặng",
+                    checked = settings.movieMode,
+                    onCheckedChange = { checked -> SettingsRepository.update { it.copy(movieMode = checked) } }
+                )
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                ExposedDropdownMenuBox(
+                    expanded = genreMenuExpanded,
+                    onExpandedChange = { genreMenuExpanded = !genreMenuExpanded },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    OutlinedTextField(
+                        value = selectedGenre.displayName,
+                        onValueChange = {},
+                        readOnly = true,
+                        label = { Text("Thể loại phim / Phong cách xưng hô") },
+                        trailingIcon = {
+                            ExposedDropdownMenuDefaults.TrailingIcon(expanded = genreMenuExpanded)
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .menuAnchor(
+                                type = ExposedDropdownMenuAnchorType.PrimaryNotEditable,
+                                enabled = true
+                            )
+                    )
+                    ExposedDropdownMenu(
+                        expanded = genreMenuExpanded,
+                        onDismissRequest = { genreMenuExpanded = false }
+                    ) {
+                        MovieGenre.entries.forEach { genre ->
+                            val isSelected = genre == selectedGenre
+                            DropdownMenuItem(
+                                text = {
+                                    Column(modifier = Modifier.fillMaxWidth()) {
+                                        Text(
+                                            text = genre.displayName,
+                                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = genre.subtitle,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = Color.Gray,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                },
+                                onClick = {
+                                    SettingsRepository.update { it.copy(movieGenreCode = genre.code) }
+                                    genreMenuExpanded = false
+                                }
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = selectedGenre.subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color.Gray,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                OutlinedTextField(
+                    value = settings.movieContextNote,
+                    onValueChange = { value ->
+                        SettingsRepository.update { it.copy(movieContextNote = value.take(160)) }
+                    },
+                    label = { Text("Ghi chú phim / xưng hô (tùy chọn)") },
+                    placeholder = { Text("VD: Phim Breaking Bad - Walter & Jesse xưng ông/cậu") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        }
+
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(1.dp, Color(0xFFE0E0E0)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(14.dp)
+            ) {
+                SectionTitle("AI Ngữ cảnh (Gemini / Local)")
+
+                val aiSubtitle = when (providerMode) {
+                    AiProviderMode.GEMINI_ONLY ->
+                        "Gemini · Đã dùng ${settings.aiCallsToday} lượt hôm nay (${apiKeys.size} key) · ${settings.aiSpeedProfile.displayName}"
+                    AiProviderMode.LOCAL_ONLY ->
+                        "AI Local (Offline) · ${if (isLocalModelReady) "Model sẵn sàng" else "Chưa tải model"}"
+                    AiProviderMode.AUTO ->
+                        "Tự động · Gemini (đã dùng ${settings.aiCallsToday} lượt) → AI Local (${if (isLocalModelReady) "Sẵn sàng" else "Chưa tải"})"
+                }
+
+                SettingSwitchRow(
+                    title = "Bật AI tinh chỉnh ngữ cảnh",
+                    subtitle = aiSubtitle,
+                    checked = settings.aiRefineEnabled,
+                    onCheckedChange = { checked -> SettingsRepository.update { it.copy(aiRefineEnabled = checked) } }
+                )
+
+                if (settings.aiRefineEnabled) {
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Text(
+                        text = "Nguồn AI tinh chỉnh",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color.Gray,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        AiProviderMode.entries.forEach { mode ->
+                            ModeChoiceButton(
+                                label = mode.buttonLabel,
+                                selected = providerMode == mode,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                            ) {
+                                SettingsRepository.update { it.copy(aiProviderModeCode = mode.code) }
+                            }
+                        }
+                    }
+
+                    if (providerMode == AiProviderMode.AUTO) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "Ưu tiên Gemini Cloud; tự chuyển ngay sang AI Local nếu hết lượt/429 hoặc mất mạng mà vẫn giữ mạch xưng hô.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color.Gray,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+
+                    if (showLocalControls) {
+                        Spacer(modifier = Modifier.height(14.dp))
+                        LocalAiSection(
+                            settings = settings,
+                            localModelManager = localModelManager,
+                            inventoryVersion = localModelInventoryVersion,
+                            downloadState = localDownloadState,
+                            isServiceRunning = isServiceRunning,
+                            isTestingLocalModel = isTestingLocalModel,
+                            localTestStatus = localTestStatus,
+                            onDownloadPreset = onDownloadLocalPreset,
+                            onCancelDownload = onCancelLocalDownload,
+                            onImportCustomModel = onImportLocalModel,
+                            onDeleteActiveModel = onDeleteActiveLocalModel,
+                            onTestLocalModel = onTestLocalModel
+                        )
+                    }
+
+                    if (showLocalControls && showGeminiControls) {
+                        Spacer(modifier = Modifier.height(14.dp))
+                        HorizontalDivider()
+                    }
+
+                    if (showGeminiControls) {
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Text(
+                        text = "Tốc độ tinh chỉnh AI",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color.Gray,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        AiSpeedProfile.entries.forEach { profile ->
+                            ModeChoiceButton(
+                                label = profile.buttonLabel,
+                                selected = settings.aiSpeedProfile == profile,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                            ) {
+                                SettingsRepository.update { it.copy(aiSpeedCode = profile.code) }
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    Text(
+                        text = "Danh sách Gemini API Key (${apiKeys.size} key · Tự chuyển key khi 429)",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color.Gray,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = newApiKeyInput,
+                            onValueChange = {
+                                newApiKeyInput = it
+                                keyActionNotice = null
+                            },
+                            label = { Text("Thêm Gemini API Key") },
+                            placeholder = { Text("Dán 1 hoặc nhiều key (mỗi dòng 1 key)") },
+                            maxLines = 2,
+                            visualTransformation = if (showNewApiKey) {
+                                VisualTransformation.None
+                            } else {
+                                PasswordVisualTransformation()
+                            },
+                            trailingIcon = {
+                                TextButton(onClick = { showNewApiKey = !showNewApiKey }) {
+                                    Text(if (showNewApiKey) "Ẩn" else "Hiện")
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        OutlinedButton(
+                            enabled = newApiKeyInput.isNotBlank(),
+                            onClick = {
+                                val added = SettingsRepository.addGeminiApiKey(newApiKeyInput)
+                                if (added) {
+                                    newApiKeyInput = ""
+                                    keyActionNotice = "Đã thêm API Key vào danh sách."
+                                } else {
+                                    keyActionNotice = "Key đã tồn tại hoặc không hợp lệ."
+                                }
+                            }
+                        ) {
+                            Text("Thêm")
+                        }
+                    }
+
+                    if (keyActionNotice != null) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = keyActionNotice ?: "",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color.Gray,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Mẹo: Dùng key từ các Google Cloud Project khác nhau để tăng hạn mức thực tế.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color.Gray,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    if (apiKeys.isEmpty()) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = Color(0xFFFFF8E1),
+                            border = BorderStroke(1.dp, Color(0xFFFFE082)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "Chưa có API Key nào. Hãy thêm ít nhất 1 key để bật AI ngữ cảnh.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFF6D4C41),
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
+                    } else {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            apiKeys.forEachIndexed { index, key ->
+                                val fp = SettingsRepository.keyFingerprint(key)
+                                GeminiKeyItemCard(
+                                    index = index,
+                                    maskedKey = SettingsRepository.maskApiKey(key),
+                                    isPrimary = index == 0,
+                                    usedToday = settings.callsTodayForKey(key),
+                                    report = quotaReportsByFingerprint[fp],
+                                    onSetPrimary = { SettingsRepository.setPrimaryGeminiApiKey(key) },
+                                    onRemove = { SettingsRepository.removeGeminiApiKey(key) }
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Button(
+                            enabled = !isCheckingQuota && apiKeys.isNotEmpty(),
+                            onClick = onCheckQuota,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(
+                                text = if (isCheckingQuota) "Đang kiểm tra..." else "Kiểm tra hạn mức",
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onOpenAiStudioRateLimits,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                        ) {
+                            Text("AI Studio ↗", fontSize = 12.sp, maxLines = 1)
+                        }
+                    }
+
+                    if (quotaCheckSummary != null) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = quotaCheckSummary,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (quotaCheckSummary.startsWith("Lỗi")) Color(0xFFD32F2F) else Color(0xFF37474F),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        ExposedDropdownMenuBox(
+                            expanded = geminiModelMenuExpanded,
+                            onExpandedChange = { geminiModelMenuExpanded = !geminiModelMenuExpanded },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            OutlinedTextField(
+                                value = settings.geminiModel,
+                                onValueChange = {},
+                                readOnly = true,
+                                singleLine = true,
+                                label = { Text("Model Gemini") },
+                                trailingIcon = {
+                                    ExposedDropdownMenuDefaults.TrailingIcon(
+                                        expanded = geminiModelMenuExpanded
+                                    )
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .menuAnchor(
+                                        type = ExposedDropdownMenuAnchorType.PrimaryNotEditable,
+                                        enabled = true
+                                    )
+                            )
+                            ExposedDropdownMenu(
+                                expanded = geminiModelMenuExpanded,
+                                onDismissRequest = { geminiModelMenuExpanded = false }
+                            ) {
+                                selectableGeminiModels.forEach { modelId ->
+                                    val rec = GeminiModelFetcher.recommendModel(modelId)
+                                    val isNew = GeminiModelFetcher.isNewModel(modelId)
+                                    val hint = GeminiModelFetcher.modelHintText(modelId)
+                                    val isSelected = modelId == settings.geminiModel
+                                    DropdownMenuItem(
+                                        text = {
+                                            Column(modifier = Modifier.fillMaxWidth()) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                ) {
+                                                    Text(
+                                                        text = modelId,
+                                                        fontWeight = if (isSelected || rec.isRecommended) {
+                                                            FontWeight.SemiBold
+                                                        } else {
+                                                            FontWeight.Normal
+                                                        },
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        modifier = Modifier.weight(1f, fill = false)
+                                                    )
+                                                    if (isNew) {
+                                                        NewModelBadge()
+                                                    }
+                                                    ModelRecommendationBadge(rec)
+                                                }
+                                                Text(
+                                                    text = hint,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = Color.Gray
+                                                )
+                                            }
+                                        },
+                                        onClick = {
+                                            SettingsRepository.update { it.copy(geminiModel = modelId) }
+                                            geminiModelMenuExpanded = false
+                                        }
+                                    )
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.width(8.dp))
+
+                        OutlinedButton(
+                            enabled = !isFetchingGeminiModels && apiKeys.isNotEmpty(),
+                            onClick = onFetchGeminiModels
+                        ) {
+                            Text(if (isFetchingGeminiModels) "..." else "Tải mới")
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (GeminiModelFetcher.isNewModel(settings.geminiModel)) {
+                            NewModelBadge()
+                        }
+                        ModelRecommendationBadge(selectedModelRec)
+                        Text(
+                            text = GeminiModelFetcher.modelHintText(settings.geminiModel),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color.DarkGray,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+
+                    if (
+                        !selectedModelRec.isRecommended &&
+                        suggestedBestModel != null &&
+                        suggestedBestModel != settings.geminiModel
+                    ) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "💡 Gợi ý tối ưu cho phụ đề phim: chọn $suggestedBestModel (chạm để áp dụng)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFF1565C0),
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    SettingsRepository.update { it.copy(geminiModel = suggestedBestModel) }
+                                }
+                                .padding(vertical = 2.dp)
+                        )
+                    }
+
+                    if (geminiModelStatus != null) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = geminiModelStatus,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (geminiModelStatus.startsWith("Lỗi")) Color(0xFFD32F2F) else Color.Gray,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GeminiKeyItemCard(
+    index: Int,
+    maskedKey: String,
+    isPrimary: Boolean,
+    usedToday: Int,
+    report: GeminiKeyQuotaReport?,
+    onSetPrimary: () -> Unit,
+    onRemove: () -> Unit
+) {
+    val borderColor = when (report?.status) {
+        GeminiKeyProbeStatus.AVAILABLE -> Color(0xFF81C784)
+        GeminiKeyProbeStatus.RATE_LIMITED -> Color(0xFFFFB74D)
+        GeminiKeyProbeStatus.INVALID_KEY, GeminiKeyProbeStatus.ERROR -> Color(0xFFE57373)
+        GeminiKeyProbeStatus.MODEL_NOT_FOUND -> Color(0xFFFFCC80)
+        null -> Color(0xFFE0E0E0)
+    }
+
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = Color(0xFFFAFAFA),
+        border = BorderStroke(1.dp, borderColor),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(
+                        text = "#${index + 1} · $maskedKey",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (isPrimary) {
+                        Box(
+                            modifier = Modifier
+                                .background(Color(0xFFE3F2FD), shape = RoundedCornerShape(6.dp))
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = "Chính",
+                                color = Color(0xFF0D47A1),
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(0.dp)) {
+                    if (!isPrimary) {
+                        TextButton(
+                            onClick = onSetPrimary,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier.heightIn(min = 40.dp)
+                        ) {
+                            Text(text = "Đặt chính", fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        }
+                    }
+                    TextButton(
+                        onClick = onRemove,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        modifier = Modifier.heightIn(min = 40.dp)
+                    ) {
+                        Text(
+                            text = "Xóa",
+                            color = Color(0xFFD32F2F),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+            }
+
+            Text(
+                text = "Đã dùng hôm nay: $usedToday lượt · Tự dừng/chuyển key khi 429",
+                style = MaterialTheme.typography.bodySmall,
+                color = Color(0xFF616161)
+            )
+
+            if (report != null) {
+                val (badgeText, badgeBg, badgeFg) = when (report.status) {
+                    GeminiKeyProbeStatus.AVAILABLE -> Triple(
+                        "✓ Còn hạn mức · ${report.latencyMs}ms",
+                        Color(0xFFE8F5E9),
+                        Color(0xFF1B5E20)
+                    )
+                    GeminiKeyProbeStatus.RATE_LIMITED -> Triple(
+                        "⏳ Hết hạn mức (429)",
+                        Color(0xFFFFF3E0),
+                        Color(0xFFE65100)
+                    )
+                    GeminiKeyProbeStatus.INVALID_KEY -> Triple(
+                        "✗ Key lỗi",
+                        Color(0xFFFFEBEE),
+                        Color(0xFFC62828)
+                    )
+                    GeminiKeyProbeStatus.MODEL_NOT_FOUND -> Triple(
+                        "⚠ Model 404",
+                        Color(0xFFFFF3E0),
+                        Color(0xFFE65100)
+                    )
+                    GeminiKeyProbeStatus.ERROR -> Triple(
+                        "⚠ Lỗi",
+                        Color(0xFFFFEBEE),
+                        Color(0xFFC62828)
+                    )
+                }
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .background(badgeBg, shape = RoundedCornerShape(6.dp))
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        Text(
+                            text = badgeText,
+                            color = badgeFg,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
+                        )
+                    }
+                    Text(
+                        text = report.detailMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = badgeFg,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NewModelBadge() {
+    Box(
+        modifier = Modifier
+            .background(Color(0xFFFBE9E7), shape = RoundedCornerShape(6.dp))
+            .padding(horizontal = 6.dp, vertical = 2.dp)
+    ) {
+        Text(
+            text = "NEW",
+            color = Color(0xFFD84315),
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
+private fun ModelRecommendationBadge(rec: GeminiModelRecommendation) {
+    val (bgColor, textColor) = when (rec) {
+        GeminiModelRecommendation.BEST_FOR_SUBTITLES -> Color(0xFFE8F5E9) to Color(0xFF1B5E20)
+        GeminiModelRecommendation.BALANCED -> Color(0xFFE3F2FD) to Color(0xFF0D47A1)
+        GeminiModelRecommendation.HIGH_ACCURACY -> Color(0xFFFFF3E0) to Color(0xFFE65100)
+        GeminiModelRecommendation.PREVIEW -> Color(0xFFF3E5F5) to Color(0xFF6A1B9A)
+        GeminiModelRecommendation.LEGACY -> Color(0xFFEEEEEE) to Color(0xFF616161)
+    }
+    Box(
+        modifier = Modifier
+            .background(bgColor, shape = RoundedCornerShape(6.dp))
+            .padding(horizontal = 6.dp, vertical = 2.dp)
+    ) {
+        Text(
+            text = if (rec.isRecommended) "⭐ ${rec.badge}" else rec.badge,
+            color = textColor,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1
+        )
+    }
+}

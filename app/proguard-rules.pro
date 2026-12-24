@@ -10,3 +10,7 @@
 -keepclassmembers class com.sun.jna.** {
     native <methods>;
 }
+
+# LiteRT-LM JNI rules
+-keep class com.google.ai.edge.litertlm.** { *; }
+-dontwarn com.google.ai.edge.litertlm.**

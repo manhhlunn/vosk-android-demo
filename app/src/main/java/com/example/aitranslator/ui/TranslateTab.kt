@@ -1,0 +1,317 @@
+package com.example.aitranslator.ui
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExposedDropdownMenuAnchorType
+import androidx.compose.material3.ExposedDropdownMenuBox
+import androidx.compose.material3.ExposedDropdownMenuDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.example.aitranslator.settings.AiProviderMode
+import com.example.aitranslator.settings.SettingsRepository
+import com.example.aitranslator.settings.SourceLanguage
+import com.example.aitranslator.settings.SubtitleSettings
+import com.example.aitranslator.settings.TranslationMode
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun TranslateTab(
+    settings: SubtitleSettings,
+    availableVoskModels: Set<String>,
+    isServiceRunning: Boolean,
+    isLocalModelReady: Boolean,
+    localModelLabel: String,
+    missingPermissions: List<AppPermissionType>,
+    onStartTranslation: (TranslationMode) -> Unit,
+    onStopTranslation: () -> Unit,
+    onNavigateToTab: (AppTab) -> Unit
+) {
+    var langMenuExpanded by remember { mutableStateOf(false) }
+    val selectedLanguage = settings.sourceLanguage
+    val currentMode = settings.translationMode
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(1.dp, Color(0xFFE0E0E0)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(14.dp)
+            ) {
+                SectionTitle("Điều khiển dịch")
+
+                ExposedDropdownMenuBox(
+                    expanded = langMenuExpanded,
+                    onExpandedChange = { langMenuExpanded = !langMenuExpanded },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    OutlinedTextField(
+                        value = "${selectedLanguage.displayName} → Tiếng Việt",
+                        onValueChange = {},
+                        readOnly = true,
+                        label = { Text("Ngôn ngữ nguồn (Audio / OCR / Live Caption)") },
+                        trailingIcon = {
+                            ExposedDropdownMenuDefaults.TrailingIcon(expanded = langMenuExpanded)
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .menuAnchor(
+                                type = ExposedDropdownMenuAnchorType.PrimaryNotEditable,
+                                enabled = true
+                            )
+                    )
+                    ExposedDropdownMenu(
+                        expanded = langMenuExpanded,
+                        onDismissRequest = { langMenuExpanded = false }
+                    ) {
+                        SourceLanguage.entries.forEach { lang ->
+                            val hasVosk = availableVoskModels.contains(lang.voskModelDir)
+                            val suffix = if (hasVosk) " · Vosk ✓" else ""
+                            DropdownMenuItem(
+                                text = { Text("${lang.displayName}$suffix") },
+                                onClick = {
+                                    SettingsRepository.update { it.copy(sourceLanguageCode = lang.code) }
+                                    langMenuExpanded = false
+                                }
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                Text(
+                    text = "Chế độ thu phụ đề",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Color.Gray,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    ModeChoiceButton(
+                        label = TranslationMode.AUDIO.displayName,
+                        selected = currentMode == TranslationMode.AUDIO,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        SettingsRepository.update { it.copy(lastMode = TranslationMode.AUDIO.code) }
+                    }
+                    ModeChoiceButton(
+                        label = TranslationMode.OCR.displayName,
+                        selected = currentMode == TranslationMode.OCR,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        SettingsRepository.update { it.copy(lastMode = TranslationMode.OCR.code) }
+                    }
+                    ModeChoiceButton(
+                        label = TranslationMode.LIVE_CAPTION.displayName,
+                        selected = currentMode == TranslationMode.LIVE_CAPTION,
+                        modifier = Modifier.weight(1.25f)
+                    ) {
+                        SettingsRepository.update { it.copy(lastMode = TranslationMode.LIVE_CAPTION.code) }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                Button(
+                    onClick = {
+                        if (isServiceRunning) onStopTranslation() else onStartTranslation(currentMode)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (isServiceRunning) Color(0xFFD32F2F) else MaterialTheme.colorScheme.primary
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                ) {
+                    Text(
+                        text = if (isServiceRunning) "Dừng dịch" else "Bật dịch (${currentMode.code})",
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        }
+
+        if (missingPermissions.isNotEmpty()) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = Color(0xFFFFF3E0),
+                border = BorderStroke(1.dp, Color(0xFFFFB74D)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp)
+                    ) {
+                        Text(
+                            text = "Thiếu quyền cho chế độ ${currentMode.displayName}",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = Color(0xFFE65100),
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Cần cấp: ${missingPermissions.joinToString(", ") { it.label }}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFF6D4C41)
+                        )
+                    }
+                    TextButton(onClick = { onNavigateToTab(AppTab.PERMISSIONS) }) {
+                        Text("Mở tab Quyền")
+                    }
+                }
+            }
+        }
+
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(1.dp, Color(0xFFE0E0E0)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 12.dp)
+            ) {
+                Text(
+                    text = "Cấu hình đang áp dụng",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 2.dp)
+                )
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                SummaryShortcutRow(
+                    title = "Phim & AI",
+                    summary = buildString {
+                        append(if (settings.movieMode) "Phim: Bật" else "Phim: Tắt")
+                        append(" · ${settings.movieGenre.displayName}")
+                        append("\nAI: ")
+                        if (!settings.aiRefineEnabled) {
+                            append("Đang tắt")
+                        } else {
+                            when (settings.aiProviderMode) {
+                                AiProviderMode.GEMINI_ONLY -> {
+                                    val keyCount = settings.effectiveGeminiApiKeys.size
+                                    append("Gemini (${settings.geminiModel}) · $keyCount key · còn ${settings.totalAiRemainingToday} lượt")
+                                }
+                                AiProviderMode.LOCAL_ONLY -> {
+                                    val status = if (isLocalModelReady) localModelLabel else "Chưa tải model"
+                                    append("AI Local · $status")
+                                }
+                                AiProviderMode.AUTO -> {
+                                    val localState = if (isLocalModelReady) "Local sẵn sàng" else "Chưa tải Local"
+                                    append("Tự động · Gemini còn ${settings.totalAiRemainingToday} lượt → $localState")
+                                }
+                            }
+                        }
+                    },
+                    onClick = { onNavigateToTab(AppTab.AI_MOVIE) }
+                )
+
+                HorizontalDivider(modifier = Modifier.padding(horizontal = 14.dp))
+
+                SummaryShortcutRow(
+                    title = "Hiển thị phụ đề",
+                    summary = "Cỡ ${settings.textSize.toInt()}sp · Nền ${(settings.bgOpacity * 100).toInt()}% · Tối đa ${settings.maxSubtitleLines} dòng · ${settings.liveCaptionDisplayStyle.displayName}",
+                    onClick = { onNavigateToTab(AppTab.SUBTITLE) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SummaryShortcutRow(
+    title: String,
+    summary: String,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 8.dp)
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = summary,
+                style = MaterialTheme.typography.bodySmall,
+                color = Color.Gray,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Text(
+            text = "Chỉnh ›",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.primary,
+            fontWeight = FontWeight.Medium
+        )
+    }
+}

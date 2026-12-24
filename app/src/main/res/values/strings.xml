@@ -1,3 +1,5 @@
 <resources>
     <string name="app_name">AI Translator</string>
+    <string name="accessibility_service_label">Live Caption Interceptor</string>
+    <string name="accessibility_service_description">Lắng nghe và đọc phụ đề trực tiếp từ Live Caption</string>
 </resources>

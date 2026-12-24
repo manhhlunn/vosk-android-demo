@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<lint>
+    <issue id="InvalidPackage">
+        <ignore regexp="net\.java\.dev\.jna:jna|jna-.*|com\.sun\.jna\.Native\.AWT" />
+    </issue>
+</lint>

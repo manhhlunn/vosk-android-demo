@@ -1,0 +1,176 @@
+package com.example.aitranslator.livecaption
+
+import android.view.accessibility.AccessibilityEvent
+import com.example.aitranslator.settings.SourceLanguage
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class LiveCaptionLogicTest {
+
+    @Test
+    fun `cleanCollectedLines strips noise tags, system controls, and duplicates`() {
+        val raw = listOf(
+            "Live Caption",
+            "(Music) Hello everyone! [Applause]",
+            "(Laughter)",
+            "Hello everyone!",
+            "Settings",
+            "How are you today?"
+        )
+        val cleaned = LiveCaptionAccessibilityService.cleanCollectedLines(raw)
+        assertEquals("Hello everyone! How are you today?", cleaned)
+    }
+
+    @Test
+    fun `extractSmartChunk keeps latest sentences within maxSentences and splits dialogue dashes`() {
+        val full = "Sentence one. Sentence two. - Hey there! - I am fine. Sentence five."
+        val chunk = LiveCaptionAccessibilityService.extractSmartChunk(full, maxSentences = 3)
+        assertEquals("- Hey there!\n- I am fine.\nSentence five.", chunk)
+    }
+
+    @Test
+    fun `extractSmartChunk splits CJK sentences cleanly`() {
+        val full = "你好。你叫什么名字？我很好！"
+        val chunk = LiveCaptionAccessibilityService.extractSmartChunk(full, maxSentences = 2)
+        assertEquals("你叫什么名字？\n我很好！", chunk)
+    }
+
+    @Test
+    fun `extractSmartChunk keeps last long sentence even if exceeding char budget`() {
+        val longSentence = "a".repeat(500)
+        val chunk = LiveCaptionAccessibilityService.extractSmartChunk("Short. $longSentence", maxSentences = 4, maxChars = 450)
+        assertEquals(longSentence, chunk)
+    }
+
+    @Test
+    fun `normalizeCacheKey normalizes whitespace, case, and Latin or CJK trailing punctuation`() {
+        assertEquals("hello world", LiveCaptionCoordinator.normalizeCacheKey("  Hello   World?! "))
+        assertEquals("你好世界", LiveCaptionCoordinator.normalizeCacheKey("你好世界。"))
+    }
+
+    @Test
+    fun `adaptEndingPunctuation matches source question and exclamation marks`() {
+        assertEquals("Bạn khỏe không?", LiveCaptionCoordinator.adaptEndingPunctuation("How are you?", "Bạn khỏe không."))
+        assertEquals("Bạn khỏe không?", LiveCaptionCoordinator.adaptEndingPunctuation("元気ですか？", "Bạn khỏe không."))
+        assertEquals("Cẩn thận!", LiveCaptionCoordinator.adaptEndingPunctuation("Watch out!", "Cẩn thận."))
+        assertEquals("Xin chào.", LiveCaptionCoordinator.adaptEndingPunctuation("Hello.", "Xin chào,"))
+    }
+
+    @Test
+    fun `isCompleteSentence and isCacheWorthy handle English and CJK correctly`() {
+        assertTrue(LiveCaptionCoordinator.isCompleteSentence("Done.", index = 0, totalLines = 1))
+        assertTrue(LiveCaptionCoordinator.isCompleteSentence("わかりました。", index = 0, totalLines = 1, SourceLanguage.JAPANESE))
+        assertFalse(LiveCaptionCoordinator.isCompleteSentence("I think", index = 1, totalLines = 2))
+        assertTrue(LiveCaptionCoordinator.isCompleteSentence("I think", index = 0, totalLines = 2))
+        assertTrue(LiveCaptionCoordinator.isCacheWorthy("Wait,", index = 0, totalLines = 1))
+        assertTrue(LiveCaptionCoordinator.isCacheWorthy("你好，", index = 0, totalLines = 1))
+    }
+
+    @Test
+    fun `needsAiContextRefinement filters trivial English greetings and supports CJK`() {
+        assertFalse(LiveCaptionCoordinator.needsAiContextRefinement("Hello", "hello", alreadyRefined = false))
+        assertFalse(LiveCaptionCoordinator.needsAiContextRefinement("I know you.", "i know you", alreadyRefined = true))
+        assertTrue(LiveCaptionCoordinator.needsAiContextRefinement("I know you.", "i know you", alreadyRefined = false))
+        assertTrue(LiveCaptionCoordinator.needsAiContextRefinement("你现在去哪里？", "你现在去哪里", alreadyRefined = false, SourceLanguage.CHINESE))
+        assertFalse(LiveCaptionCoordinator.needsAiContextRefinement("好", "好", alreadyRefined = false, SourceLanguage.CHINESE))
+    }
+
+    @Test
+    fun `cleanCollectedLines preserves spoken dialogue after arbitrary sound cues`() {
+        val raw = listOf(
+            "(panting) Run!",
+            "(gunshot) Get down!",
+            "(chuckles) Nice try. [door slams]",
+            "(music play"
+        )
+        val cleaned = LiveCaptionAccessibilityService.cleanCollectedLines(raw)
+        assertEquals("Run! Get down! Nice try.", cleaned)
+    }
+
+    @Test
+    fun `extractSmartChunk does not split common movie titles and abbreviations`() {
+        val full = "Dr. House, wait! Mr. Smith and Capt. Rogers are here."
+        val chunk = LiveCaptionAccessibilityService.extractSmartChunk(full, maxSentences = 4)
+        assertEquals("Dr. House, wait!\nMr. Smith and Capt. Rogers are here.", chunk)
+    }
+
+    @Test
+    fun `shouldSkipUnstableDraft filters short fragments and trailing English stopwords`() {
+        assertTrue(LiveCaptionCoordinator.shouldSkipUnstableDraft("The", "", SourceLanguage.ENGLISH))
+        assertTrue(LiveCaptionCoordinator.shouldSkipUnstableDraft("I went to", "I went", SourceLanguage.ENGLISH))
+        assertFalse(LiveCaptionCoordinator.shouldSkipUnstableDraft("I went home", "I went", SourceLanguage.ENGLISH))
+        assertTrue(LiveCaptionCoordinator.shouldSkipUnstableDraft("你好", "", SourceLanguage.CHINESE))
+        assertFalse(LiveCaptionCoordinator.shouldSkipUnstableDraft("你好吗", "", SourceLanguage.CHINESE))
+    }
+
+    @Test
+    fun `isSystemControl matches exact control labels without dropping movie dialogue`() {
+        assertTrue(LiveCaptionAccessibilityService.isSystemControl("Close"))
+        assertTrue(LiveCaptionAccessibilityService.isSystemControl("  Settings  "))
+        assertTrue(LiveCaptionAccessibilityService.isSystemControl("Live Caption"))
+        assertTrue(LiveCaptionAccessibilityService.isSystemControl("Live Caption is on"))
+        assertTrue(LiveCaptionAccessibilityService.isSystemControl("Collapse"))
+
+        assertFalse(LiveCaptionAccessibilityService.isSystemControl("Stay close to me!"))
+        assertFalse(LiveCaptionAccessibilityService.isSystemControl("The bridge is going to collapse."))
+        assertFalse(LiveCaptionAccessibilityService.isSystemControl("Check the settings on the console."))
+        assertFalse(LiveCaptionAccessibilityService.isSystemControl("We need to expand the search."))
+
+        val cleaned = LiveCaptionAccessibilityService.cleanCollectedLines(
+            listOf("Close", "Stay close to me!", "The bridge collapsed.")
+        )
+        assertEquals("Stay close to me! The bridge collapsed.", cleaned)
+    }
+
+    @Test
+    fun `isSystemControl filters language badges with locale suffixes without dropping dialogue`() {
+        assertTrue(LiveCaptionAccessibilityService.isSystemControl("Tiếng Anh (Hoa Kỳ)"))
+        assertTrue(LiveCaptionAccessibilityService.isSystemControl("Tiếng Trung (Giản thể)"))
+        assertTrue(LiveCaptionAccessibilityService.isSystemControl("English (United States)"))
+        assertTrue(LiveCaptionAccessibilityService.isSystemControl("Japanese (Japan)"))
+
+        assertFalse(LiveCaptionAccessibilityService.isSystemControl("Do you speak English?"))
+        assertFalse(LiveCaptionAccessibilityService.isSystemControl("English is hard."))
+    }
+
+    @Test
+    fun `pickPrimaryCaptionIndex prefers longest caption text over shorter trailing badge`() {
+        val candidates = listOf(
+            LiveCaptionAccessibilityService.CaptionBoundsCandidate(
+                text = "Did you wash your hands for dinner? And Looks",
+                width = 832,
+                height = 107
+            ),
+            LiveCaptionAccessibilityService.CaptionBoundsCandidate(
+                text = "EN-US",
+                width = 557,
+                height = 181
+            )
+        )
+        assertEquals(0, LiveCaptionAccessibilityService.pickPrimaryCaptionIndex(candidates))
+    }
+
+    @Test
+    fun `shouldHandleEvent ignores content-changed events from unrelated apps`() {
+        assertFalse(
+            LiveCaptionAccessibilityService.shouldHandleEvent(
+                AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
+                "com.google.android.youtube"
+            )
+        )
+        assertTrue(
+            LiveCaptionAccessibilityService.shouldHandleEvent(
+                AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
+                "com.google.android.as"
+            )
+        )
+        assertTrue(
+            LiveCaptionAccessibilityService.shouldHandleEvent(
+                AccessibilityEvent.TYPE_WINDOWS_CHANGED,
+                "com.google.android.youtube"
+            )
+        )
+    }
+}
