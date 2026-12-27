@@ -16,9 +16,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
+import androidx.lifecycle.lifecycleScope
+import com.example.aitranslator.livecaption.LiveCaptionSystemController
 import com.example.aitranslator.overlay.SubtitleOverlayService
 import com.example.aitranslator.settings.SettingsRepository
 import com.example.aitranslator.settings.TranslationMode
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
@@ -74,6 +78,13 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         SettingsRepository.init(applicationContext)
         refreshPermissionStatus()
+        lifecycleScope.launch {
+            SubtitleOverlayService.isRunning.collect {
+                // Đợi hệ thống cập nhật Settings.Secure sau khi tự bật/tắt Accessibility rồi làm mới UI quyền
+                delay(250L)
+                refreshPermissionStatus()
+            }
+        }
         setContent {
             MaterialTheme {
                 val permissionNotice by permissionNoticeState
@@ -172,6 +183,15 @@ class MainActivity : ComponentActivity() {
 
         val currentSettings = SettingsRepository.settings.value
         if (mode == TranslationMode.LIVE_CAPTION) {
+            if (LiveCaptionSystemController.hasWriteSecureSettings(this)) {
+                LiveCaptionSystemController.onStartLiveCaptionSession(this)
+                refreshPermissionStatus()
+            } else if (!PermissionStatusChecker.isAccessibilityServiceEnabled(this)) {
+                permissionNoticeState.value =
+                    "Chưa bật quyền Accessibility cho Live Caption.\n\nBạn có thể bật thủ công trong Cài đặt → Hỗ trợ tiếp cận, hoặc cấp WRITE_SECURE_SETTINGS 1 lần qua ADB (xem tab Quyền) để app tự động bật/tắt cả Accessibility và Live Caption của máy."
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                return
+            }
             val serviceIntent = Intent(this, SubtitleOverlayService::class.java).apply {
                 putExtra("mode", TranslationMode.LIVE_CAPTION.code)
                 putExtra("source_language", currentSettings.sourceLanguageCode)

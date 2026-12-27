@@ -7,6 +7,7 @@ import com.example.aitranslator.settings.AiProviderMode
 import com.example.aitranslator.settings.MovieGenre
 import com.example.aitranslator.settings.SettingsRepository
 import com.example.aitranslator.settings.SourceLanguage
+import com.example.aitranslator.settings.SubtitleDisplayMode
 import com.example.aitranslator.settings.TranslationMode
 import com.google.android.gms.tasks.Task
 import com.google.mlkit.nl.translate.TranslateLanguage
@@ -31,11 +32,22 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
+data class SubtitleDisplaySegment(
+    val text: String,
+    val isSettled: Boolean = true
+)
+
+data class FormattedSubtitleSpan(
+    val text: String,
+    val isSettled: Boolean
+)
+
 data class SubtitleState(
     val originalText: String = "",
     val translatedText: String = "",
     val isDraft: Boolean = true,
-    val hasDraftLastLine: Boolean = false
+    val hasDraftLastLine: Boolean = false,
+    val segments: List<SubtitleDisplaySegment> = emptyList()
 )
 
 sealed interface TranslationInput {
@@ -75,7 +87,8 @@ private class BoundedKeyMap<V>(private val maxEntries: Int = 64) {
 private data class HistoryItem(
     val original: String,
     val translated: String,
-    val isAiRefined: Boolean = false
+    val isAiRefined: Boolean = false,
+    val isSettled: Boolean = true
 )
 
 private data class FinalTranslationRequest(
@@ -83,7 +96,8 @@ private data class FinalTranslationRequest(
     val appendContext: Boolean,
     val draftFallback: String,
     val languageGeneration: Long,
-    val ocrGeneration: Long = 0L
+    val ocrGeneration: Long = 0L,
+    val audioDraftSeq: Long = 0L
 )
 
 class TranslationPipeline internal constructor(
@@ -126,6 +140,9 @@ class TranslationPipeline internal constructor(
         private const val TAG = "AITranslator"
         private const val AUDIO_OCR_SILENCE_CLEAR_MS = 8_000L
         const val AI_TRANSLATED_PREFIX = "✦ "
+        const val ROLLING_HISTORY_MAX_SENTENCES = 15
+
+        private val SPEAKER_DASH_PREFIX_REGEX = Regex("^[-–—]\\s+")
 
         private val EN_STANDALONE_CONNECTORS = setOf(
             "then", "and", "or", "but", "so", "the", "a", "an",
@@ -139,10 +156,92 @@ class TranslationPipeline internal constructor(
             "え", "えっと", "えー", "えーと", "あ", "あの", "うーん", "うん", "まあ", "その", "で", "と", "が", "を", "に", "は", "も"
         )
 
-        internal fun formatDisplayTranslation(translated: String, isAiRefined: Boolean): String {
-            val trimmed = translated.trim()
-            if (trimmed.isEmpty() || !isAiRefined) return trimmed
-            return if (trimmed.startsWith(AI_TRANSLATED_PREFIX)) trimmed else "$AI_TRANSLATED_PREFIX$trimmed"
+        internal fun formatDisplayTranslation(translated: String): String {
+            return translated.trim().removePrefix(AI_TRANSLATED_PREFIX).trim()
+        }
+
+        /**
+         * Ghép các câu dịch thành dòng chảy liên tục giống Google Live Caption:
+         * - Các câu nối tiếp nhau bằng dấu cách trên cùng dòng (câu ngắn như "Ok.", "Hey." không bị mất nội dung cũ).
+         * - Chỉ xuống dòng mới khi có dấu gạch đầu dòng đổi người nói ("- ", "– ", "— ").
+         */
+        internal fun joinRollingTranscript(segments: List<String>): String {
+            val sb = StringBuilder()
+            for (raw in segments) {
+                for (sub in raw.split('\n')) {
+                    val cleaned = formatDisplayTranslation(sub).trim()
+                    if (cleaned.isEmpty()) continue
+                    if (sb.isNotEmpty()) {
+                        if (SPEAKER_DASH_PREFIX_REGEX.containsMatchIn(cleaned)) {
+                            sb.append('\n')
+                        } else {
+                            sb.append(' ')
+                        }
+                    }
+                    sb.append(cleaned)
+                }
+            }
+            return sb.toString()
+        }
+
+        /**
+         * Chia dòng chảy phụ đề thành các span sáng (đã chốt AI / câu ngắn / fallback) và mờ (nháp / đang chờ AI):
+         * - Chế độ [aiOnlyMode] = true: chỉ hiển thị phần tiền tố đã chốt liên tiếp (giữ đúng thứ tự thoại, không nhảy chữ).
+         * - Chế độ [aiOnlyMode] = false (Hybrid): phần đã chốt chảy liên tiếp ở trên; phần đang chờ AI / nháp luôn bắt đầu
+         *   ở dòng mới bên dưới ranh giới để chữ đang đọc không bị xô lệch ngang khi AI cập nhật lô trên.
+         */
+        fun buildRollingDisplaySpans(
+            segments: List<SubtitleDisplaySegment>,
+            aiOnlyMode: Boolean = false
+        ): List<FormattedSubtitleSpan> {
+            val normalizedSegments = segments.mapNotNull { seg ->
+                val cleaned = formatDisplayTranslation(seg.text)
+                // Giữ lại placeholder đang chờ AI (text rỗng, isSettled = false) để bảo toàn thứ tự thoại
+                if (cleaned.isEmpty() && seg.isSettled) null else SubtitleDisplaySegment(cleaned, seg.isSettled)
+            }
+            if (normalizedSegments.isEmpty()) return emptyList()
+
+            val settledPrefixCount = normalizedSegments.indexOfFirst { !it.isSettled }
+                .let { if (it < 0) normalizedSegments.size else it }
+
+            val visibleSegments = if (aiOnlyMode) {
+                normalizedSegments.take(settledPrefixCount)
+            } else {
+                normalizedSegments
+            }
+            if (visibleSegments.isEmpty()) return emptyList()
+
+            val spans = mutableListOf<FormattedSubtitleSpan>()
+            var hasAnyText = false
+            var startedPendingBlock = false
+
+            visibleSegments.forEachIndexed { segIndex, seg ->
+                if (seg.text.isEmpty()) return@forEachIndexed
+                val inSettledBlock = segIndex < settledPrefixCount
+                val isFirstPendingText = !aiOnlyMode && settledPrefixCount > 0 && !inSettledBlock && !startedPendingBlock
+
+                seg.text.split('\n').forEachIndexed { subIdx, rawSub ->
+                    val sub = formatDisplayTranslation(rawSub).trim()
+                    if (sub.isEmpty()) return@forEachIndexed
+
+                    val separator = when {
+                        !hasAnyText -> ""
+                        isFirstPendingText && subIdx == 0 -> "\n"
+                        SPEAKER_DASH_PREFIX_REGEX.containsMatchIn(sub) -> "\n"
+                        else -> " "
+                    }
+                    val chunk = separator + sub
+                    val last = spans.lastOrNull()
+                    if (last != null && last.isSettled == inSettledBlock) {
+                        spans[spans.lastIndex] = last.copy(text = last.text + chunk)
+                    } else {
+                        spans.add(FormattedSubtitleSpan(text = chunk, isSettled = inSettledBlock))
+                    }
+                    hasAnyText = true
+                    if (!inSettledBlock) startedPendingBlock = true
+                }
+            }
+            return spans
         }
 
         internal fun isStandaloneFillerOrConnector(text: String, language: SourceLanguage): Boolean {
@@ -244,8 +343,7 @@ class TranslationPipeline internal constructor(
     private val history = mutableListOf<HistoryItem>()
     private val historyMutex = Mutex()
 
-    private fun effectiveMaxHistorySentences(): Int =
-        SettingsRepository.settings.value.maxSubtitleLines.coerceIn(2, 4)
+    private fun effectiveMaxHistorySentences(): Int = ROLLING_HISTORY_MAX_SENTENCES
 
     @Volatile
     private var liveCaptionInputHandler: (suspend (CaptionData, Boolean) -> Unit)? = null
@@ -256,8 +354,14 @@ class TranslationPipeline internal constructor(
     @Volatile
     private var externalAiBatchListener: (suspend (List<AiDialogueBatcher.RefinedItem>, Long) -> Unit)? = null
 
+    @Volatile
+    private var externalKeysSettledListener: (suspend (Set<String>) -> Unit)? = null
+
     private val directAiCurrentVi = BoundedKeyMap<String>(maxEntries = 64)
     private val directAiAppendContext = BoundedKeyMap<Boolean>(maxEntries = 64)
+
+    @Volatile
+    private var pendingDirectOcrSource: String = ""
     private val aiBatcher: AiDialogueBatcher by lazy(LazyThreadSafetyMode.NONE) {
         createAiBatcher()
     }
@@ -266,15 +370,19 @@ class TranslationPipeline internal constructor(
         scope = scope,
         cooldownRemainingMs = { aiCooldownRemainingMs() },
         isActive = { !isClosed },
-        resolveCurrentTranslation = { key, sourceText ->
-            externalTranslationResolver?.invoke(key) ?: directAiCurrentVi[key] ?: sourceText
+        resolveCurrentTranslation = { key, _ ->
+            externalTranslationResolver?.invoke(key) ?: directAiCurrentVi[key] ?: ""
         },
         refineBatch = { ctx, targets -> refineDialogueBatchWithAi(ctx, targets) },
+        refineBatchStreaming = { ctx, targets, onPartial ->
+            refineDialogueBatchWithAi(ctx, targets, onPartial)
+        },
         onBatchRefined = { refinedItems, duration ->
             applyBatchTranslations(refinedItems, duration)
         },
         onBatchFallback = { fallbackItems ->
             val settings = SettingsRepository.settings.value
+            val upgradedKeys = mutableSetOf<String>()
             if (settings.aiProviderMode != AiProviderMode.LOCAL_ONLY && fallbackItems.isNotEmpty()) {
                 val t0 = System.currentTimeMillis()
                 val sources = fallbackItems.map { it.second }
@@ -283,6 +391,7 @@ class TranslationPipeline internal constructor(
                 val upgraded = fallbackItems.mapIndexedNotNull { idx, (key, src) ->
                     val vi = batchHttp[idx] ?: translateAccurate(src)
                     if (!vi.isNullOrBlank()) {
+                        upgradedKeys.add(key)
                         AiDialogueBatcher.RefinedItem(key, src, vi, engineTag = "GOOGLE_HTTP_FALLBACK")
                     } else {
                         null
@@ -293,10 +402,85 @@ class TranslationPipeline internal constructor(
                     applyBatchTranslations(upgraded, duration)
                 }
             }
+            val remainingKeys = fallbackItems.map { it.first }.filter { it !in upgradedKeys }.toSet()
+            if (remainingKeys.isNotEmpty()) {
+                markKeysSettledWithoutAi(remainingKeys)
+            }
+        },
+        onItemsSettledWithoutAi = { keys ->
+            markKeysSettledWithoutAi(keys)
         },
         batchConfigProvider = { effectiveAiBatchConfig() },
         isRefineEnabledProvider = { isAiRefineAvailable() }
     )
+
+    private suspend fun markKeysSettledWithoutAi(keys: Set<String>) {
+        if (keys.isEmpty()) return
+
+        // Cứu hộ bằng ML Kit nếu câu đang ở chế độ 100% AI (chưa từng dịch ML Kit trước) mà AI + HTTP đều lỗi
+        val missingSources = historyMutex.withLock {
+            history
+                .filter { !it.isSettled && it.translated.isBlank() && AiDialogueBatcher.normalizeCacheKey(it.original) in keys }
+                .map { it.original }
+                .distinct()
+        }
+        val emergencyTranslations = HashMap<String, String>()
+        for (src in missingSources) {
+            val fallbackVi = translateFast(src)
+            if (!fallbackVi.isNullOrBlank()) {
+                emergencyTranslations[src] = fallbackVi
+            }
+        }
+
+        var changed = false
+        val snapshot = historyMutex.withLock {
+            for (i in history.indices) {
+                val item = history[i]
+                if (!item.isSettled && AiDialogueBatcher.normalizeCacheKey(item.original) in keys) {
+                    val resolvedText = item.translated.ifBlank { emergencyTranslations[item.original] ?: "" }
+                    history[i] = item.copy(translated = resolvedText, isSettled = true)
+                    changed = true
+                }
+            }
+            history.toList()
+        }
+        if (changed) {
+            emitHistorySnapshot(snapshot, reason = "AI_SETTLED_FALLBACK")
+        } else {
+            val current = _subtitle.value
+            val pendingOcr = pendingDirectOcrSource
+            if (pendingOcr.isNotBlank() && AiDialogueBatcher.normalizeCacheKey(pendingOcr) in keys) {
+                pendingDirectOcrSource = ""
+                val emergencyOcr = translateFast(pendingOcr)
+                if (!emergencyOcr.isNullOrBlank()) {
+                    val formatted = formatDisplayTranslation(emergencyOcr)
+                    emitSubtitle(
+                        SubtitleState(
+                            originalText = pendingOcr,
+                            translatedText = formatted,
+                            isDraft = false,
+                            hasDraftLastLine = false,
+                            segments = listOf(SubtitleDisplaySegment(formatted, isSettled = true))
+                        ),
+                        reason = "AI_SETTLED_FALLBACK"
+                    )
+                }
+            } else if (
+                !current.isDraft &&
+                current.originalText.isNotBlank() &&
+                AiDialogueBatcher.normalizeCacheKey(current.originalText) in keys &&
+                current.segments.any { !it.isSettled }
+            ) {
+                emitSubtitle(
+                    current.copy(
+                        segments = listOf(SubtitleDisplaySegment(current.translatedText, isSettled = true))
+                    ),
+                    reason = "AI_SETTLED_FALLBACK"
+                )
+            }
+        }
+        externalKeysSettledListener?.invoke(keys)
+    }
 
     private suspend fun applyBatchTranslations(
         refinedItems: List<AiDialogueBatcher.RefinedItem>,
@@ -311,16 +495,28 @@ class TranslationPipeline internal constructor(
                     original = item.sourceText,
                     upgradedTranslation = item.translated,
                     isAiRefined = isAi,
-                    reason = "AI_REFINE:${item.engineTag}"
+                    isSettled = true,
+                    reason = "AI_REFINE:${item.engineTag}",
+                    matchKey = item.key
                 )
             } else {
                 val current = _subtitle.value
-                if (current.originalText == item.sourceText) {
+                val pendingOcr = pendingDirectOcrSource
+                val matchesCurrent =
+                    (current.originalText.isNotBlank() && AiDialogueBatcher.normalizeCacheKey(current.originalText) == item.key) ||
+                    (pendingOcr.isNotBlank() && AiDialogueBatcher.normalizeCacheKey(pendingOcr) == item.key)
+                if (matchesCurrent) {
+                    if (pendingOcr.isNotBlank() && AiDialogueBatcher.normalizeCacheKey(pendingOcr) == item.key) {
+                        pendingDirectOcrSource = ""
+                    }
+                    val formatted = formatDisplayTranslation(item.translated)
                     emitSubtitle(
                         current.copy(
-                            translatedText = formatDisplayTranslation(item.translated, isAi),
+                            originalText = item.sourceText,
+                            translatedText = formatted,
                             isDraft = false,
-                            hasDraftLastLine = false
+                            hasDraftLastLine = false,
+                            segments = listOf(SubtitleDisplaySegment(formatted, isSettled = true))
                         ),
                         reason = "AI_REFINE:${item.engineTag}"
                     )
@@ -333,11 +529,13 @@ class TranslationPipeline internal constructor(
     fun attachLiveCaptionAdapter(
         onInput: suspend (CaptionData, Boolean) -> Unit,
         resolveTranslation: (key: String) -> String?,
-        onAiBatchRefined: suspend (List<AiDialogueBatcher.RefinedItem>, Long) -> Unit
+        onAiBatchRefined: suspend (List<AiDialogueBatcher.RefinedItem>, Long) -> Unit,
+        onKeysSettledWithoutAi: suspend (Set<String>) -> Unit = {}
     ) {
         liveCaptionInputHandler = onInput
         externalTranslationResolver = resolveTranslation
         externalAiBatchListener = onAiBatchRefined
+        externalKeysSettledListener = onKeysSettledWithoutAi
     }
 
     private fun emitSubtitle(state: SubtitleState, reason: String) {
@@ -358,6 +556,15 @@ class TranslationPipeline internal constructor(
         when (input) {
             is TranslationInput.AudioDraft -> {
                 if (isStandaloneFillerOrConnector(input.text, lang)) return
+                // Báo số từ đang nói dở cho AiDialogueBatcher (kể cả chế độ 100% AI) để cắt sớm các câu đã hoàn chỉnh khi pending + draft >= ngưỡng từ
+                val draftSeq = audioDraftSeq.incrementAndGet()
+                scope.launch {
+                    if (!isClosed && draftSeq == audioDraftSeq.get()) {
+                        aiBatcher.updateActiveDraft(input.text, lang)
+                    }
+                }
+                // Ở chế độ 100% AI, bản nháp luôn bị ẩn -> bỏ qua dịch ML Kit để không tốn CPU
+                if (isDirectAiOnlyActive()) return
                 TranslationTraceLogger.logInput("AUDIO_DRAFT", mode, lang, input.text)
                 translateDraft(input.text, appendContext = true)
             }
@@ -408,6 +615,7 @@ class TranslationPipeline internal constructor(
     }
 
     private val draftTranslationId = AtomicInteger(0)
+    private val audioDraftSeq = AtomicLong(0L)
     private var draftTranslationJob: Job? = null
     private var ocrHttpUpgradeJob: Job? = null
     private val ocrGeneration = AtomicLong(0L)
@@ -420,6 +628,12 @@ class TranslationPipeline internal constructor(
 
     @Volatile
     private var lastDraftInputText: String = ""
+
+    @Volatile
+    private var activeDraftOriginal: String = ""
+
+    @Volatile
+    private var activeDraftTranslated: String = ""
 
     @Volatile
     private var pendingDraftText: String? = null
@@ -481,6 +695,10 @@ class TranslationPipeline internal constructor(
         } catch (_: Exception) {}
         directAiCurrentVi.clear()
         directAiAppendContext.clear()
+        audioDraftSeq.incrementAndGet()
+        activeDraftOriginal = ""
+        activeDraftTranslated = ""
+        aiRefinerRouter.resetSession()
         scope.launch {
             aiBatcher.clear()
             historyMutex.withLock { history.clear() }
@@ -511,10 +729,12 @@ class TranslationPipeline internal constructor(
             if (isClosed) return null
             mlKitTranslator to currentSourceLanguage
         }
-        val includeTech = SettingsRepository.settings.value.useTechGlossary
+        val settings = SettingsRepository.settings.value
+        val includeTech = settings.useTechGlossary
+        val genre = settings.movieGenre
 
         val preprocessed = if (lang == SourceLanguage.ENGLISH) {
-            TechGlossary.preprocessForMlKit(text, includeTechRules = includeTech)
+            TechGlossary.preprocessForMlKit(text, includeTechRules = includeTech, genre = genre)
         } else {
             text
         }
@@ -528,11 +748,11 @@ class TranslationPipeline internal constructor(
                 activeTranslator.translate(preprocessed).awaitCancellable()
             }
             if (!isValidVietnamese(text, mlResult, preprocessed)) {
-                TranslationTraceLogger.logStage("ML_KIT", SettingsRepository.settings.value.translationMode, System.currentTimeMillis() - t0, text, null)
+                TranslationTraceLogger.logStage("ML_KIT", settings.translationMode, System.currentTimeMillis() - t0, text, null)
                 return null
             }
             val polished = if (lang == SourceLanguage.ENGLISH) {
-                TechGlossary.postprocessTranslation(text, mlResult, includeTechRules = includeTech)
+                TechGlossary.postprocessTranslation(text, mlResult, includeTechRules = includeTech, genre = genre)
             } else {
                 mlResult.trim()
             }
@@ -626,27 +846,40 @@ class TranslationPipeline internal constructor(
                     if (translated != null) {
                         lastDraftTranslated = translated
                         if (draftId == draftTranslationId.get()) {
+                            activeDraftOriginal = currentText
+                            activeDraftTranslated = translated
                             val maxKeep = (effectiveMaxHistorySentences() - 1).coerceAtLeast(1)
-                            val (histOrig, histTrans) = historyMutex.withLock {
-                                val recent = history.takeLast(maxKeep)
-                                recent.map { it.original } to recent.map { formatDisplayTranslation(it.translated, it.isAiRefined) }
+                            val recent = historyMutex.withLock {
+                                history.takeLast(maxKeep)
                             }
+                            val formattedDraft = formatDisplayTranslation(translated)
                             val displayOriginal = if (currentAppend) {
-                                (histOrig + currentText).joinToString("\n")
+                                joinRollingTranscript(recent.map { it.original } + currentText)
                             } else {
                                 currentText
                             }
-                            val displayTranslated = if (currentAppend) {
-                                (histTrans + translated).joinToString("\n")
+                            val displaySegments = if (currentAppend) {
+                                recent.map {
+                                    SubtitleDisplaySegment(
+                                        text = formatDisplayTranslation(it.translated),
+                                        isSettled = it.isSettled
+                                    )
+                                } + SubtitleDisplaySegment(formattedDraft, isSettled = false)
                             } else {
-                                translated
+                                listOf(SubtitleDisplaySegment(formattedDraft, isSettled = false))
+                            }
+                            val displayTranslated = if (currentAppend) {
+                                joinRollingTranscript(displaySegments.map { it.text })
+                            } else {
+                                formattedDraft
                             }
                             emitSubtitle(
                                 SubtitleState(
                                     originalText = displayOriginal,
                                     translatedText = displayTranslated,
                                     isDraft = true,
-                                    hasDraftLastLine = true
+                                    hasDraftLastLine = true,
+                                    segments = displaySegments
                                 ),
                                 reason = "DRAFT_ML_KIT"
                             )
@@ -667,14 +900,19 @@ class TranslationPipeline internal constructor(
     }
 
     fun translateFinal(text: String, appendContext: Boolean = true) {
-        if (text.isBlank()) return
+        val cleaned = text.trim()
+        if (cleaned.isEmpty()) return
         scheduleSilenceAutoClear()
 
         draftTranslationJob?.cancel()
         draftTranslationJob = null
         pendingDraftText = null
         lastDraftInputText = ""
+        activeDraftOriginal = ""
+        activeDraftTranslated = ""
+        pendingDirectOcrSource = ""
         draftTranslationId.incrementAndGet()
+        val currentDraftSeq = audioDraftSeq.incrementAndGet()
 
         val draftFallback = lastDraftTranslated
         lastDraftTranslated = ""
@@ -689,11 +927,12 @@ class TranslationPipeline internal constructor(
 
         finalChannel.trySend(
             FinalTranslationRequest(
-                text = text,
+                text = cleaned,
                 appendContext = appendContext,
                 draftFallback = draftFallback,
                 languageGeneration = languageGeneration.get(),
-                ocrGeneration = currentOcrGen
+                ocrGeneration = currentOcrGen,
+                audioDraftSeq = currentDraftSeq
             )
         )
     }
@@ -703,10 +942,27 @@ class TranslationPipeline internal constructor(
         // Với OCR (appendContext=false), bỏ qua khung cũ nếu khung OCR mới hơn đã tới để không dồn backlog
         if (!req.appendContext && req.ocrGeneration != ocrGeneration.get()) return
 
+        // Xóa số từ nháp của chính câu vừa kết thúc (nếu chưa có AudioDraft mới hơn cho câu kế tiếp) để tránh tính trùng từ
+        if (req.audioDraftSeq == audioDraftSeq.get()) {
+            aiBatcher.updateActiveDraft(null, currentSourceLanguage)
+        }
+
         val text = req.text
         val appendContext = req.appendContext
         var committed = false
         var committedVi = ""
+
+        // Chế độ 100% AI: đẩy thẳng câu gốc vào AI (không chạy ML Kit trước để tiết kiệm CPU, giảm trễ & token)
+        if (isDirectAiOnlyActive() && willSentenceAwaitAi(text)) {
+            draftTranslationId.incrementAndGet()
+            if (appendContext) {
+                updateFinalState(text, translated = "", appendContext = true, replaceExisting = false, reason = "AI_ONLY_PENDING")
+            } else {
+                pendingDirectOcrSource = text
+            }
+            enqueueDirectAiRefine(text, currentVi = "", appendContext = appendContext)
+            return
+        }
 
         // 1. Dịch nhanh qua ML Kit trước (10-30ms) để màn hình cập nhật ngay
         val quickMl = translateFast(text)
@@ -787,7 +1043,8 @@ class TranslationPipeline internal constructor(
             key = key,
             sourceText = sourceText,
             currentVi = currentVi,
-            alreadyRefined = false
+            alreadyRefined = false,
+            immediateFlush = !appendContext
         )
     }
 
@@ -795,15 +1052,21 @@ class TranslationPipeline internal constructor(
         key: String,
         sourceText: String,
         currentVi: String,
-        alreadyRefined: Boolean
+        alreadyRefined: Boolean,
+        immediateFlush: Boolean = false
     ) {
         aiBatcher.recordAndMaybeEnqueue(
             key = key,
             sourceText = sourceText,
             currentVi = currentVi,
             alreadyRefined = alreadyRefined,
-            sourceLanguage = currentSourceLanguage
+            sourceLanguage = currentSourceLanguage,
+            immediateFlush = immediateFlush
         )
+    }
+
+    suspend fun updateAiActiveDraft(draftText: String?) {
+        aiBatcher.updateActiveDraft(draftText, currentSourceLanguage)
     }
 
     fun cancelAiBatchTimer() {
@@ -813,48 +1076,87 @@ class TranslationPipeline internal constructor(
     suspend fun clearAiHistory() {
         directAiCurrentVi.clear()
         directAiAppendContext.clear()
+        aiRefinerRouter.resetSession()
         aiBatcher.clear()
+    }
+
+    private fun emitHistorySnapshot(snapshot: List<HistoryItem>, reason: String) {
+        val current = _subtitle.value
+        val displayable = snapshot.filter { it.translated.isNotBlank() || !it.isSettled }
+        if (!current.isDraft) {
+            val segments = displayable.map {
+                SubtitleDisplaySegment(
+                    text = formatDisplayTranslation(it.translated),
+                    isSettled = it.isSettled
+                )
+            }
+            emitSubtitle(
+                SubtitleState(
+                    originalText = joinRollingTranscript(snapshot.map { it.original }),
+                    translatedText = joinRollingTranscript(segments.map { it.text }),
+                    isDraft = false,
+                    hasDraftLastLine = false,
+                    segments = segments
+                ),
+                reason = reason
+            )
+        } else if (activeDraftTranslated.isNotBlank()) {
+            val draftOrig = activeDraftOriginal
+            val draftTrans = formatDisplayTranslation(activeDraftTranslated)
+            val maxKeep = (effectiveMaxHistorySentences() - 1).coerceAtLeast(1)
+            val recent = displayable.takeLast(maxKeep)
+            val segments = recent.map {
+                SubtitleDisplaySegment(
+                    text = formatDisplayTranslation(it.translated),
+                    isSettled = it.isSettled
+                )
+            } + SubtitleDisplaySegment(draftTrans, isSettled = false)
+            emitSubtitle(
+                SubtitleState(
+                    originalText = joinRollingTranscript(recent.map { it.original } + draftOrig),
+                    translatedText = joinRollingTranscript(segments.map { it.text }),
+                    isDraft = true,
+                    hasDraftLastLine = true,
+                    segments = segments
+                ),
+                reason = reason
+            )
+        }
     }
 
     private suspend fun replaceHistoryTranslation(
         original: String,
         upgradedTranslation: String,
         isAiRefined: Boolean = false,
-        reason: String = "HISTORY_UPGRADE"
+        isSettled: Boolean? = null,
+        reason: String = "HISTORY_UPGRADE",
+        matchKey: String = AiDialogueBatcher.normalizeCacheKey(original)
     ) {
         val snapshot = historyMutex.withLock {
-            val idx = history.indexOfLast { it.original == original }
-            if (idx < 0) return@withLock null
-            history[idx] = HistoryItem(original, upgradedTranslation, isAiRefined = isAiRefined || history[idx].isAiRefined)
+            val matchingIndices = history.indices.filter { idx ->
+                AiDialogueBatcher.normalizeCacheKey(history[idx].original) == matchKey
+            }
+            if (matchingIndices.isEmpty()) return@withLock null
+
+            val targetIndices = matchingIndices.filter { idx ->
+                val existing = history[idx]
+                !existing.isSettled || (!existing.isAiRefined && isAiRefined)
+            }.ifEmpty { listOf(matchingIndices.last()) }
+
+            for (idx in targetIndices) {
+                val existing = history[idx]
+                val nextAi = isAiRefined || existing.isAiRefined
+                val nextSettled = isSettled ?: existing.isSettled || !willSentenceAwaitAi(existing.original, alreadyRefined = nextAi)
+                history[idx] = existing.copy(
+                    translated = upgradedTranslation,
+                    isAiRefined = nextAi,
+                    isSettled = nextSettled
+                )
+            }
             history.toList()
         } ?: return
 
-        val current = _subtitle.value
-        if (!current.isDraft) {
-            emitSubtitle(
-                SubtitleState(
-                    originalText = snapshot.joinToString("\n") { it.original },
-                    translatedText = snapshot.joinToString("\n") { formatDisplayTranslation(it.translated, it.isAiRefined) },
-                    isDraft = false,
-                    hasDraftLastLine = false
-                ),
-                reason = reason
-            )
-        } else if (current.originalText.isNotBlank() && current.translatedText.isNotBlank()) {
-            val draftOrig = current.originalText.substringAfterLast('\n')
-            val draftTrans = current.translatedText.substringAfterLast('\n')
-            val maxKeep = (effectiveMaxHistorySentences() - 1).coerceAtLeast(1)
-            val recent = snapshot.takeLast(maxKeep)
-            emitSubtitle(
-                SubtitleState(
-                    originalText = (recent.map { it.original } + draftOrig).joinToString("\n"),
-                    translatedText = (recent.map { formatDisplayTranslation(it.translated, it.isAiRefined) } + draftTrans).joinToString("\n"),
-                    isDraft = true,
-                    hasDraftLastLine = true
-                ),
-                reason = reason
-            )
-        }
+        emitHistorySnapshot(snapshot, reason = reason)
     }
 
     private suspend fun updateFinalState(
@@ -864,28 +1166,64 @@ class TranslationPipeline internal constructor(
         replaceExisting: Boolean = false,
         reason: String = "FINAL"
     ) {
+        val settledNow = !willSentenceAwaitAi(original, alreadyRefined = false)
         if (appendContext) {
             val maxKeep = effectiveMaxHistorySentences()
-            val (displayOriginal, displayTranslated) = historyMutex.withLock {
+            val (displayOriginal, segments) = historyMutex.withLock {
                 if (replaceExisting && history.isNotEmpty() && history.last().original == original) {
-                    history[history.size - 1] = HistoryItem(original, translated, isAiRefined = false)
+                    val prev = history.last()
+                    history[history.size - 1] = HistoryItem(
+                        original = original,
+                        translated = translated,
+                        isAiRefined = prev.isAiRefined,
+                        isSettled = prev.isSettled || settledNow
+                    )
                 } else {
-                    history.add(HistoryItem(original, translated, isAiRefined = false))
+                    history.add(
+                        HistoryItem(
+                            original = original,
+                            translated = translated,
+                            isAiRefined = false,
+                            isSettled = settledNow
+                        )
+                    )
                 }
                 while (history.size > maxKeep) {
                     history.removeAt(0)
                 }
-                history.joinToString("\n") { it.original } to
-                    history.joinToString("\n") { formatDisplayTranslation(it.translated, it.isAiRefined) }
+                joinRollingTranscript(history.map { it.original }) to
+                    history.map {
+                        SubtitleDisplaySegment(
+                            text = formatDisplayTranslation(it.translated),
+                            isSettled = it.isSettled
+                        )
+                    }
             }
             emitSubtitle(
-                SubtitleState(displayOriginal, displayTranslated, isDraft = false, hasDraftLastLine = false),
+                SubtitleState(
+                    originalText = displayOriginal,
+                    translatedText = joinRollingTranscript(segments.map { it.text }),
+                    isDraft = false,
+                    hasDraftLastLine = false,
+                    segments = segments
+                ),
                 reason = reason
             )
         } else {
             historyMutex.withLock { history.clear() }
+            val formatted = formatDisplayTranslation(translated)
             emitSubtitle(
-                SubtitleState(original, translated, isDraft = false, hasDraftLastLine = false),
+                SubtitleState(
+                    originalText = original,
+                    translatedText = formatted,
+                    isDraft = false,
+                    hasDraftLastLine = false,
+                    segments = if (formatted.isBlank()) {
+                        emptyList()
+                    } else {
+                        listOf(SubtitleDisplaySegment(formatted, isSettled = settledNow))
+                    }
+                ),
                 reason = reason
             )
         }
@@ -894,15 +1232,22 @@ class TranslationPipeline internal constructor(
     fun updateDirectSubtitle(
         translatedText: String,
         hasDraftLastLine: Boolean = false,
-        reason: String = "DIRECT_SUBTITLE"
+        reason: String = "DIRECT_SUBTITLE",
+        segments: List<SubtitleDisplaySegment>? = null
     ) {
         silenceAutoClearJob?.cancel()
+        val effectiveSegments = segments ?: if (translatedText.isBlank()) {
+            emptyList()
+        } else {
+            listOf(SubtitleDisplaySegment(translatedText, isSettled = !hasDraftLastLine))
+        }
         emitSubtitle(
             SubtitleState(
                 originalText = "",
                 translatedText = translatedText,
                 isDraft = false,
-                hasDraftLastLine = hasDraftLastLine
+                hasDraftLastLine = hasDraftLastLine,
+                segments = effectiveSegments
             ),
             reason = reason
         )
@@ -917,9 +1262,14 @@ class TranslationPipeline internal constructor(
         ocrGeneration.incrementAndGet()
         pendingDraftText = null
         lastDraftInputText = ""
+        activeDraftOriginal = ""
+        activeDraftTranslated = ""
+        pendingDirectOcrSource = ""
         draftTranslationId.incrementAndGet()
+        audioDraftSeq.incrementAndGet()
         lastDraftTranslated = ""
         scope.launch {
+            aiBatcher.updateActiveDraft(null, currentSourceLanguage)
             historyMutex.withLock { history.clear() }
         }
         emitSubtitle(SubtitleState("", "", isDraft = false, hasDraftLastLine = false), reason = "CLEAR_HISTORY")
@@ -927,6 +1277,25 @@ class TranslationPipeline internal constructor(
 
     fun isAiRefineAvailable(): Boolean =
         isAiRefineAvailableOverride?.invoke() ?: aiRefinerRouter.isRefineAvailable()
+
+    fun isDirectAiOnlyActive(): Boolean =
+        SettingsRepository.settings.value.subtitleDisplayMode == SubtitleDisplayMode.AI_ONLY &&
+            isAiRefineAvailable()
+
+    /**
+     * Câu đã hoàn tất này có đang chờ AI (Gemini / AI Local) tinh chỉnh hay không.
+     * - Trả về false nếu AI tắt/chưa sẵn sàng/GOOGLE_HTTP, câu đã được tinh chỉnh, hoặc câu ngắn miễn AI ("Ok.", "Hey.").
+     */
+    fun willSentenceAwaitAi(sourceText: String, alreadyRefined: Boolean = false): Boolean {
+        if (alreadyRefined || !isAiRefineAvailable()) return false
+        val key = AiDialogueBatcher.normalizeCacheKey(sourceText)
+        return AiDialogueBatcher.needsAiContextRefinement(
+            sourceText = sourceText,
+            key = key,
+            alreadyRefined = false,
+            sourceLanguage = currentSourceLanguage
+        )
+    }
 
     /**
      * Có gọi Google HTTP trực tiếp sau ML Kit hay không:
@@ -960,13 +1329,14 @@ class TranslationPipeline internal constructor(
 
     suspend fun refineDialogueBatchWithAi(
         context: List<AiContextPair>,
-        targets: List<AiTargetItem>
+        targets: List<AiTargetItem>,
+        onPartialResult: (suspend (id: Int, translated: String, engineTag: String) -> Unit)? = null
     ): AiRefineResult {
         val lang = currentSourceLanguage
         if (refineBatchOverride != null) {
             return refineBatchOverride.invoke(context, targets, lang)
         }
-        return aiRefinerRouter.refineDialogueBatch(context, targets, lang)
+        return aiRefinerRouter.refineDialogueBatch(context, targets, lang, onPartialResult)
     }
 
     fun close() {

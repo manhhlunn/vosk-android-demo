@@ -1,8 +1,12 @@
 package com.example.aitranslator.translation
 
+import com.example.aitranslator.settings.MovieGenre
+
 /**
- * Từ điển hỗ trợ dịch Anh -> Việt gồm 2 lớp tách biệt:
+ * Từ điển hỗ trợ dịch Anh -> Việt gồm 3 lớp tách biệt:
  * - Lớp khẩu ngữ / hội thoại phim: luôn chạy cho tiếng Anh để ML Kit không dịch đen mặt chữ.
+ * - Lớp đặc thù theo thể loại phim ([MovieGenre]): sửa các lỗi dịch cứng phổ biến trong phim Hành động/Hình sự,
+ *   Trinh thám, Hài/Đời thường... mà không làm ảnh hưởng nghĩa thông thường ở thể loại khác.
  * - Lớp thuật ngữ CNTT / AI: chỉ chạy khi [includeTechRules] = true (chế độ Công nghệ hoặc tắt Movie Mode),
  *   tránh sửa nhầm nghĩa bình thường trong phim (vd "frontier", "token", "dividers").
  */
@@ -61,7 +65,75 @@ object TechGlossary {
         PhraseRule(Regex("(?i)\\bout of the blue\\b"), "suddenly"),
         PhraseRule(Regex("(?i)\\bso far so good\\b"), "everything is fine so far"),
         PhraseRule(Regex("(?i)\\bfair enough\\b"), "that is reasonable"),
-        PhraseRule(Regex("(?i)\\bup to you\\b"), "your decision")
+        PhraseRule(Regex("(?i)\\bup to you\\b"), "your decision"),
+        PhraseRule(Regex("(?i)\\bknock yourself out\\b"), "go ahead and do it"),
+        PhraseRule(Regex("(?i)\\bno hard feelings\\b"), "no resentment"),
+        PhraseRule(Regex("(?i)\\bwatch your back\\b"), "be careful of danger behind you"),
+        PhraseRule(Regex("(?i)\\bon the same page\\b"), "in agreement"),
+        PhraseRule(Regex("(?i)\\bcall it a day\\b"), "stop working for today"),
+        PhraseRule(Regex("(?i)\\bwhat(?:'s| is) the catch\\b"), "what is the hidden problem"),
+        PhraseRule(Regex("(?i)\\bfor crying out loud\\b"), "oh come on"),
+        PhraseRule(Regex("(?i)\\bgive it a shot\\b"), "try it"),
+        PhraseRule(Regex("(?i)\\bkeep it together\\b"), "stay calm and composed"),
+        PhraseRule(Regex("(?i)\\bsnap out of it\\b"), "wake up and regain control"),
+        PhraseRule(Regex("(?i)\\bspill the beans\\b"), "reveal the secret"),
+        PhraseRule(Regex("(?i)\\bhit the road\\b"), "start leaving now"),
+        PhraseRule(Regex("(?i)\\bback off\\b"), "step back"),
+        PhraseRule(Regex("(?i)\\bget lost\\b"), "go away"),
+        PhraseRule(Regex("(?i)\\byou bet\\b"), "of course"),
+        PhraseRule(Regex("(?i)\\bdead serious\\b"), "completely serious"),
+        PhraseRule(Regex("(?i)\\bmake up your mind\\b"), "decide now")
+    )
+
+    // Tiền xử lý đặc thù theo thể loại (chỉ kích hoạt khi chọn đúng thể loại)
+    private val actionCrimePreprocessRules = listOf(
+        PhraseRule(Regex("(?i)\\bcopy that\\b"), "understood"),
+        PhraseRule(Regex("(?i)\\broger that\\b"), "understood"),
+        PhraseRule(Regex("(?i)\\bstand down\\b"), "lower your weapons"),
+        PhraseRule(Regex("(?i)\\bcall for backup\\b"), "call for reinforcements"),
+        PhraseRule(Regex("(?i)\\bneed backup\\b"), "need reinforcements"),
+        PhraseRule(Regex("(?i)\\bsend backup\\b"), "send reinforcements"),
+        PhraseRule(Regex("(?i)\\bwearing a wire\\b"), "wearing a hidden microphone"),
+        PhraseRule(Regex("(?i)\\bdrop the gun\\b"), "put down the gun"),
+        PhraseRule(Regex("(?i)\\bhands up\\b"), "raise your hands")
+    )
+
+    // Hậu xử lý đặc thù cho Hành động / Hình sự / Trinh thám
+    private val actionCrimePostprocessRules = listOf(
+        ConditionalPostRule(
+            sourceRequired = Regex("(?i)\\bbackup\\b"),
+            sourceForbidden = Regex("(?i)\\b(?:data|file|files|drive|cloud|server|system|database)\\b"),
+            targetPattern = Regex("(?i)(?<!\\p{L})(?:bản sao lưu|sao lưu)(?!\\p{L})"),
+            replacement = "chi viện"
+        ),
+        ConditionalPostRule(
+            sourceRequired = Regex("(?i)\\bcopy\\s+that\\b"),
+            targetPattern = Regex("(?i)(?<!\\p{L})(?:sao chép (?:điều )?(?:đó|nó)|chép lại điều đó)(?!\\p{L})"),
+            replacement = "rõ rồi"
+        ),
+        ConditionalPostRule(
+            sourceRequired = Regex("(?i)\\bstand\\s+down\\b"),
+            targetPattern = Regex("(?i)(?<!\\p{L})(?:đứng xuống|bước xuống)(?!\\p{L})"),
+            replacement = "hạ vũ khí"
+        ),
+        ConditionalPostRule(
+            sourceRequired = Regex("(?i)\\bwearing\\s+a\\s+wire\\b"),
+            targetPattern = Regex("(?i)(?<!\\p{L})(?:đeo|mang|mặc)\\s+(?:một\\s+)?(?:sợi\\s+)?dây(?: điện)?(?!\\p{L})"),
+            replacement = "gắn máy nghe lén"
+        )
+    )
+
+    private val mysteryPostprocessRules = listOf(
+        ConditionalPostRule(
+            sourceRequired = Regex("(?i)\\balibi\\b"),
+            targetPattern = Regex("(?i)(?<!\\p{L})bằng chứng ngoại phạm(?!\\p{L})"),
+            replacement = "chứng cứ ngoại phạm"
+        ),
+        ConditionalPostRule(
+            sourceRequired = Regex("(?i)\\b(?:a|any|new|solid|good)\\s+lead\\b"),
+            targetPattern = Regex("(?i)(?<!\\p{L})(?:chì|dẫn đầu|khách hàng tiềm năng)(?!\\p{L})"),
+            replacement = "manh mối"
+        )
     )
 
     // Tiền xử lý dành riêng cho nội dung CNTT / AI / tài liệu kỹ thuật
@@ -168,10 +240,19 @@ object TechGlossary {
         )
     }
 
-    fun preprocessForMlKit(source: String, includeTechRules: Boolean = true): String {
+    fun preprocessForMlKit(
+        source: String,
+        includeTechRules: Boolean = true,
+        genre: MovieGenre? = null
+    ): String {
         var result = source
         if (includeTechRules) {
             for ((pattern, replacement) in techPreprocessRules) {
+                result = pattern.replace(result, replacement)
+            }
+        }
+        if (genre == MovieGenre.ACTION_CRIME || genre == MovieGenre.HORROR_MYSTERY || genre == MovieGenre.SCI_FI_FANTASY) {
+            for ((pattern, replacement) in actionCrimePreprocessRules) {
                 result = pattern.replace(result, replacement)
             }
         }
@@ -181,28 +262,46 @@ object TechGlossary {
         return result
     }
 
+    private fun applyConditionalPostRules(
+        source: String,
+        initial: String,
+        rules: List<ConditionalPostRule>
+    ): String {
+        var result = initial
+        for ((sourceRequired, sourceForbidden, targetPattern, replacement) in rules) {
+            if (!sourceRequired.containsMatchIn(source)) continue
+            if (sourceForbidden != null && sourceForbidden.containsMatchIn(source)) continue
+
+            result = targetPattern.replace(result) { match ->
+                val originalMatch = match.value
+                if (match.range.first == 0 && originalMatch.firstOrNull()?.isUpperCase() == true) {
+                    replacement.replaceFirstChar { it.uppercaseChar() }
+                } else {
+                    replacement
+                }
+            }
+        }
+        return result
+    }
+
     fun postprocessTranslation(
         source: String,
         translated: String,
-        includeTechRules: Boolean = true
+        includeTechRules: Boolean = true,
+        genre: MovieGenre? = null
     ): String {
         if (translated.isBlank()) return translated
         var result = translated
 
-        if (includeTechRules) {
-            for ((sourceRequired, sourceForbidden, targetPattern, replacement) in techPostprocessRules) {
-                if (!sourceRequired.containsMatchIn(source)) continue
-                if (sourceForbidden != null && sourceForbidden.containsMatchIn(source)) continue
+        if (genre == MovieGenre.ACTION_CRIME || genre == MovieGenre.SCI_FI_FANTASY) {
+            result = applyConditionalPostRules(source, result, actionCrimePostprocessRules)
+        } else if (genre == MovieGenre.HORROR_MYSTERY) {
+            result = applyConditionalPostRules(source, result, actionCrimePostprocessRules)
+            result = applyConditionalPostRules(source, result, mysteryPostprocessRules)
+        }
 
-                result = targetPattern.replace(result) { match ->
-                    val originalMatch = match.value
-                    if (match.range.first == 0 && originalMatch.firstOrNull()?.isUpperCase() == true) {
-                        replacement.replaceFirstChar { it.uppercaseChar() }
-                    } else {
-                        replacement
-                    }
-                }
-            }
+        if (includeTechRules) {
+            result = applyConditionalPostRules(source, result, techPostprocessRules)
 
             for ((term, sourcePattern, targetPattern) in canonicalTermRules) {
                 if (sourcePattern.containsMatchIn(source)) {

@@ -176,4 +176,54 @@ class LocalLlmPromptingAndCatalogTest {
             LocalLlmOutputParser.parse(bulletedAndBold, singleTarget, SourceLanguage.ENGLISH, false)[0]
         )
     }
+
+    @Test
+    fun `prompt builders omit ML Kit draft hints by default to reduce tokens and anchoring bias`() {
+        val target = AiTargetItem(0, "Are you kidding me?", "Bạn đang đùa tôi à?")
+        val localPrompt = LocalLlmPromptBuilder.build(
+            context = emptyList(),
+            targets = listOf(target),
+            sourceLanguage = SourceLanguage.ENGLISH,
+            movieGenre = MovieGenre.COMEDY_SITCOM
+        )
+        assertFalse(localPrompt.userPrompt.contains("(draft:"))
+        assertFalse(localPrompt.userPrompt.contains("Bạn đang đùa tôi à"))
+        assertTrue(localPrompt.userPrompt.contains("[0] \"Are you kidding me?\""))
+
+        val geminiPayload = GeminiRefiner.buildDialoguePayload(
+            context = emptyList(),
+            targets = listOf(target),
+            sourceLanguage = SourceLanguage.ENGLISH,
+            movieGenre = MovieGenre.COMEDY_SITCOM
+        ).toString()
+        assertFalse(geminiPayload.contains("(draft:"))
+        assertFalse(geminiPayload.contains("Bạn đang đùa tôi à"))
+    }
+
+    @Test
+    fun `IncrementalIndexedLineParser emits completed lines immediately and strips split think tags`() {
+        val targets = listOf(
+            AiTargetItem(0, "Where are you going?", ""),
+            AiTargetItem(1, "Wait for me!", "")
+        )
+        val parser = IncrementalIndexedLineParser(
+            targets = targets,
+            sourceLanguage = SourceLanguage.ENGLISH,
+            includeTechRules = false,
+            movieGenre = MovieGenre.CASUAL
+        )
+
+        assertTrue(parser.appendDelta("<thi").isEmpty())
+        assertTrue(parser.appendDelta("nk>thinking about pronouns</thi").isEmpty())
+        assertTrue(parser.appendDelta("nk>[0] Cậu đi đâu").isEmpty())
+
+        val firstEmit = parser.appendDelta(" thế?\n[1] Đợi tớ")
+        assertEquals(listOf(0 to "Cậu đi đâu thế?"), firstEmit)
+
+        val secondEmit = parser.appendDelta(" với!")
+        assertTrue(secondEmit.isEmpty())
+
+        val finalEmit = parser.finish()
+        assertEquals(listOf(1 to "Đợi tớ với!"), finalEmit)
+    }
 }

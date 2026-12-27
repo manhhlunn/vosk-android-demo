@@ -6,7 +6,10 @@ data class AiBatchConfig(
     val minBatchWaitMs: Long,
     val fastBatchWaitMs: Long,
     val batchSize: Int,
-    val contextWindow: Int
+    val contextWindow: Int,
+    val triggerSentences: Int? = null,
+    val triggerWords: Int = 10,
+    val countActiveDraftTowardsWords: Boolean = true
 )
 
 enum class ActiveAiBackend {
@@ -32,8 +35,11 @@ interface DialogueRefiner {
     suspend fun refineDialogueBatch(
         context: List<AiContextPair>,
         targets: List<AiTargetItem>,
-        sourceLanguage: SourceLanguage
+        sourceLanguage: SourceLanguage,
+        onPartialResult: (suspend (id: Int, translated: String, engineTag: String) -> Unit)? = null
     ): AiRefineResult
+
+    fun resetSession() {}
 
     fun close() {}
 }

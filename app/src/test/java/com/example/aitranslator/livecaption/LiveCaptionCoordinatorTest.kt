@@ -1,12 +1,14 @@
 package com.example.aitranslator.livecaption
 
 import android.graphics.Rect
-import com.example.aitranslator.settings.AiSpeedProfile
 import com.example.aitranslator.settings.SettingsRepository
 import com.example.aitranslator.settings.SourceLanguage
+import com.example.aitranslator.settings.SubtitleDisplayMode
 import com.example.aitranslator.settings.SubtitleSettings
 import com.example.aitranslator.translation.AiRefineResult
+import com.example.aitranslator.translation.FormattedSubtitleSpan
 import com.example.aitranslator.translation.TranslationPipeline
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -16,6 +18,7 @@ import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.util.concurrent.CopyOnWriteArrayList
@@ -46,7 +49,7 @@ class LiveCaptionCoordinatorTest {
     @Test
     fun `upgrades evicted AI-refined line once without repeated Google calls`() = runTest {
         SettingsRepository.update(persist = false) {
-            it.copy(aiRefineEnabled = true, aiSpeedCode = AiSpeedProfile.FAST.code)
+            it.copy(aiRefineEnabled = true, geminiTriggerWords = 6)
         }
         val googleCalls = AtomicInteger(0)
         val pipeline = TranslationPipeline(
@@ -85,11 +88,11 @@ class LiveCaptionCoordinatorTest {
             cacheCapacity = 2
         )
 
-        // 1. Dịch và tinh chỉnh AI dòng đầu (GEMINI_ONLY đẩy thẳng ML Kit -> AI, gắn ký hiệu ✦, không gọi thừa Google HTTP)
+        // 1. Dịch và tinh chỉnh AI dòng đầu (GEMINI_ONLY đẩy thẳng ML Kit -> AI, không gắn ký hiệu ✦, không gọi thừa Google HTTP)
         coordinator.handleCaptionData(CaptionData("What are you doing?", Rect()), skipDebounce = true)
         advanceTimeBy(2_000L)
         runCurrent()
-        assertEquals("✦ AI: Bạn đang làm gì?", pipeline.subtitle.value.translatedText)
+        assertEquals("AI: Bạn đang làm gì?", pipeline.subtitle.value.translatedText)
         assertEquals(0, googleCalls.get())
 
         // 2. Thêm 2 câu khác để đẩy "What are you doing?" khỏi LRU cache (capacity = 2)
@@ -110,7 +113,10 @@ class LiveCaptionCoordinatorTest {
         runCurrent()
 
         assertEquals(callsBeforeRepeat + 1, googleCalls.get())
-        assertEquals("Cậu đang làm gì vậy?", pipeline.subtitle.value.translatedText)
+        assertEquals(
+            "AI: Bạn đang làm gì? AI: Tôi đang đi ngay. AI: Đợi tôi ở đây. Cậu đang làm gì vậy?",
+            pipeline.subtitle.value.translatedText
+        )
         pipeline.close()
     }
 
@@ -138,12 +144,12 @@ class LiveCaptionCoordinatorTest {
         coordinator.handleCaptionData(CaptionData("Hello.\nI went", Rect()), skipDebounce = false)
         advanceTimeBy(500L)
         runCurrent()
-        assertEquals("Xin chào.\nTôi đã đi", pipeline.subtitle.value.translatedText)
+        assertEquals("Xin chào. Tôi đã đi", pipeline.subtitle.value.translatedText)
 
         // Thêm từ nối "to" ở cuối dòng nháp -> không được làm biến mất "Tôi đã đi"
         coordinator.handleCaptionData(CaptionData("Hello.\nI went to", Rect()), skipDebounce = false)
         runCurrent()
-        assertEquals("Xin chào.\nTôi đã đi", pipeline.subtitle.value.translatedText)
+        assertEquals("Xin chào. Tôi đã đi", pipeline.subtitle.value.translatedText)
         pipeline.close()
     }
 
@@ -173,13 +179,13 @@ class LiveCaptionCoordinatorTest {
 
         coordinator.handleCaptionData(CaptionData("Hello Sally.\nWhat's this?", Rect()), skipDebounce = true)
         runCurrent()
-        assertEquals("Xin chào Sally.\nCái gì thế này?", pipeline.subtitle.value.translatedText)
+        assertEquals("Xin chào Sally. Cái gì thế này?", pipeline.subtitle.value.translatedText)
 
-        // Khi Live Caption bắt đầu câu mới bằng 1 từ ("It's"), phải giữ nguyên 2 dòng đã dịch, không tụt xuống 1 dòng
+        // Khi Live Caption bắt đầu câu mới bằng 1 từ ("It's"), phải giữ nguyên các câu đã dịch, không dịch nháp 1 từ
         coordinator.handleCaptionData(CaptionData("Hello.\nHello Sally.\nWhat's this?\nIt's", Rect()), skipDebounce = false)
         advanceTimeBy(600L)
         runCurrent()
-        assertEquals("Xin chào Sally.\nCái gì thế này?", pipeline.subtitle.value.translatedText)
+        assertEquals("Xin chào Sally. Cái gì thế này?", pipeline.subtitle.value.translatedText)
         assertFalse("Không được dịch nháp 1 từ 'It's'", fastCalls.contains("It's"))
         pipeline.close()
     }
@@ -211,7 +217,7 @@ class LiveCaptionCoordinatorTest {
         coordinator.handleCaptionData(CaptionData("Line one.\nLine two?\nAnd", Rect()), skipDebounce = false)
         advanceTimeBy(120L)
         runCurrent()
-        assertEquals("Dòng một.\nDòng hai?", pipeline.subtitle.value.translatedText)
+        assertEquals("Dòng một. Dòng hai?", pipeline.subtitle.value.translatedText)
         assertFalse("Không được dịch hay cache từ đơn 'And'", fastCalls.contains("And"))
         pipeline.close()
     }
@@ -246,11 +252,11 @@ class LiveCaptionCoordinatorTest {
         coordinator.handleCaptionData(CaptionData("Hello.\nDid you wash your hands", Rect()), skipDebounce = false)
         advanceTimeBy(600L)
         runCurrent()
-        assertEquals("Xin chào.\nBạn đã rửa tay", pipeline.subtitle.value.translatedText)
+        assertEquals("Xin chào. Bạn đã rửa tay", pipeline.subtitle.value.translatedText)
 
         coordinator.handleCaptionData(CaptionData("Hello.\nDid you wash your hands for", Rect()), skipDebounce = false)
         runCurrent()
-        assertEquals("Xin chào.\nBạn đã rửa tay", pipeline.subtitle.value.translatedText)
+        assertEquals("Xin chào. Bạn đã rửa tay", pipeline.subtitle.value.translatedText)
         pipeline.close()
     }
 
@@ -307,11 +313,11 @@ class LiveCaptionCoordinatorTest {
         coordinator.handleCaptionData(CaptionData("How are you?", Rect()), skipDebounce = false)
         advanceTimeBy(400L)
         runCurrent()
-        assertEquals("Bạn thế nào?", pipeline.subtitle.value.translatedText)
+        assertEquals("Cái gì thế này? Bạn thế nào?", pipeline.subtitle.value.translatedText)
 
         advanceTimeBy(400L)
         runCurrent()
-        assertEquals("Bạn khỏe không?", pipeline.subtitle.value.translatedText)
+        assertEquals("Cái gì thế này? Bạn khỏe không?", pipeline.subtitle.value.translatedText)
 
         collectJob.cancel()
         pipeline.close()
@@ -378,9 +384,434 @@ class LiveCaptionCoordinatorTest {
         coordinator.handleCaptionData(CaptionData("One two three four five", Rect()), skipDebounce = false)
         advanceTimeBy(150L)
         runCurrent()
-        assertEquals("Một hai ba bốn năm", pipeline.subtitle.value.translatedText)
+        assertEquals("Tôi muốn về nhà. Một hai ba bốn năm", pipeline.subtitle.value.translatedText)
 
         collectJob.cancel()
+        pipeline.close()
+    }
+
+    @Test
+    fun `rolling buffer retains context across many short utterances, breaks on speaker dash, and clears on hide`() = runTest {
+        SettingsRepository.update(persist = false) {
+            it.copy(aiRefineEnabled = true, geminiTriggerWords = 10, maxSubtitleLines = 2)
+        }
+        val pipeline = TranslationPipeline(
+            scope = backgroundScope,
+            initialLanguage = SourceLanguage.ENGLISH,
+            fastTranslateOverride = { text, _ ->
+                when (text) {
+                    "We have to get out of here immediately." -> "Chúng ta phải ra khỏi đây ngay lập tức."
+                    "Ok." -> "Được."
+                    "Hey." -> "Này."
+                    "- Are you sure?" -> "- Cậu chắc chứ?"
+                    "- Yes, let's go." -> "- Ừ, đi thôi."
+                    else -> null
+                }
+            },
+            accurateTranslateOverride = { _, _ -> null },
+            refineBatchOverride = { _, targets, _ ->
+                AiRefineResult.Success(
+                    targets.associate { target ->
+                        val refined = when (target.sourceText) {
+                            "We have to get out of here immediately." -> "Ta phải chuồn khỏi đây ngay!"
+                            else -> target.currentVietnamese
+                        }
+                        target.id to refined
+                    }
+                )
+            },
+            cooldownRemainingOverride = { 0L },
+            isAiRefineAvailableOverride = { true }
+        )
+        val coordinator = LiveCaptionCoordinator(
+            scope = backgroundScope,
+            translationPipeline = pipeline,
+            isLiveCaptionActive = { true },
+            onUpdateOverlayBounds = {}
+        )
+
+        // 1. Câu dài đầu tiên xuất hiện
+        coordinator.handleCaptionData(
+            CaptionData("We have to get out of here immediately.", Rect()),
+            skipDebounce = true
+        )
+        runCurrent()
+        assertEquals("Chúng ta phải ra khỏi đây ngay lập tức.", pipeline.subtitle.value.translatedText)
+
+        // 2. Nhiều câu cực ngắn tới liên tiếp dù Google Live Caption đã cuộn mất câu dài -> không bị mất câu dài
+        coordinator.handleCaptionData(CaptionData("Ok.\nHey.", Rect()), skipDebounce = true)
+        runCurrent()
+        assertEquals(
+            "Chúng ta phải ra khỏi đây ngay lập tức. Được. Này.",
+            pipeline.subtitle.value.translatedText
+        )
+
+        // 3. Đổi người nói ("- ") -> tự xuống dòng mới; đồng thời đủ ngưỡng 2 câu nên AI tinh chỉnh câu 1 ngay tại chỗ
+        coordinator.handleCaptionData(CaptionData("Hey.\n- Are you sure?\n- Yes, let's go.", Rect()), skipDebounce = true)
+        runCurrent()
+        assertEquals(
+            "Ta phải chuồn khỏi đây ngay! Được. Này.\n- Cậu chắc chứ?\n- Ừ, đi thôi.",
+            pipeline.subtitle.value.translatedText
+        )
+
+        // 4. Live Caption đóng -> xóa sạch bộ đệm lịch sử
+        coordinator.handleCaptionData(CaptionData("", Rect(), isVisible = false), skipDebounce = true)
+        runCurrent()
+        assertEquals("", pipeline.subtitle.value.translatedText)
+
+        pipeline.close()
+    }
+
+    @Test
+    fun `AI_ONLY mode skips ML Kit for drafts and AI sentences, enqueues immediately, and falls back lazily if AI fails`() = runTest {
+        SettingsRepository.update(persist = false) {
+            it.copy(
+                aiRefineEnabled = true,
+                subtitleDisplayModeCode = SubtitleDisplayMode.AI_ONLY.code,
+                geminiTriggerWords = 6
+            )
+        }
+        val fastCalls = CopyOnWriteArrayList<String>()
+        val aiReceivedDrafts = CopyOnWriteArrayList<String>()
+        var aiShouldSkip = false
+
+        val pipeline = TranslationPipeline(
+            scope = backgroundScope,
+            initialLanguage = SourceLanguage.ENGLISH,
+            fastTranslateOverride = { text, _ ->
+                fastCalls.add(text)
+                when (text) {
+                    "Ok." -> "Được."
+                    "Offline fallback sentence." -> "Câu cứu hộ offline."
+                    else -> "ML:$text"
+                }
+            },
+            accurateTranslateOverride = { _, _ -> null },
+            accurateBatchOverride = { _, _ -> emptyMap() },
+            refineBatchOverride = { _, targets, _ ->
+                targets.forEach { aiReceivedDrafts.add(it.currentVietnamese) }
+                if (aiShouldSkip) {
+                    AiRefineResult.Skipped
+                } else {
+                    AiRefineResult.Success(targets.associate { it.id to "AI: ${it.sourceText}" })
+                }
+            },
+            cooldownRemainingOverride = { 0L },
+            isAiRefineAvailableOverride = { true }
+        )
+        val coordinator = LiveCaptionCoordinator(
+            scope = backgroundScope,
+            translationPipeline = pipeline,
+            isLiveCaptionActive = { true },
+            onUpdateOverlayBounds = {}
+        )
+
+        // 1. Nháp đang nói dở -> bỏ qua hoàn toàn (0 gọi ML Kit)
+        coordinator.handleCaptionData(CaptionData("Where are we going", Rect()), skipDebounce = false)
+        advanceTimeBy(600L)
+        runCurrent()
+        assertEquals(emptyList<String>(), fastCalls)
+
+        // 2. Câu đã hoàn tất cần AI -> đẩy thẳng vào AI (0 gọi ML Kit, không đợi 80ms debounce, draft rỗng)
+        coordinator.handleCaptionData(CaptionData("Where are we going right now?", Rect()), skipDebounce = false)
+        runCurrent()
+        assertEquals(emptyList<String>(), fastCalls)
+        assertEquals(listOf(""), aiReceivedDrafts)
+        assertEquals("AI: Where are we going right now?", pipeline.subtitle.value.translatedText)
+
+        // 3. Câu ngắn miễn AI ("Ok.") -> dùng ML Kit nhanh và hiện ngay
+        coordinator.handleCaptionData(CaptionData("Where are we going right now?\nOk.", Rect()), skipDebounce = false)
+        runCurrent()
+        assertEquals(listOf("Ok."), fastCalls)
+        assertEquals(
+            listOf(FormattedSubtitleSpan("AI: Where are we going right now? Được.", isSettled = true)),
+            TranslationPipeline.buildRollingDisplaySpans(pipeline.subtitle.value.segments, aiOnlyMode = true)
+        )
+
+        // 4. Khi AI + Google HTTP đều thất bại -> cứu hộ lười bằng ML Kit để không mất câu
+        aiShouldSkip = true
+        coordinator.handleCaptionData(
+            CaptionData("Ok.\nOffline fallback sentence.", Rect()),
+            skipDebounce = false
+        )
+        advanceTimeBy(com.example.aitranslator.translation.AiDialogueBatcher.DEFAULT_IDLE_FLUSH_MS + 100L)
+        runCurrent()
+        assertEquals(listOf("Ok.", "Offline fallback sentence."), fastCalls)
+        assertEquals(
+            listOf(FormattedSubtitleSpan("AI: Where are we going right now? Được. Câu cứu hộ offline.", isSettled = true)),
+            TranslationPipeline.buildRollingDisplaySpans(pipeline.subtitle.value.segments, aiOnlyMode = true)
+        )
+
+        pipeline.close()
+    }
+
+    @Test
+    fun `AI_ONLY Live Caption deduplicates in-flight AI calls, preserves trivial replies across cancels, and ignores late results after hide`() = runTest {
+        SettingsRepository.update(persist = false) {
+            it.copy(
+                aiRefineEnabled = true,
+                subtitleDisplayModeCode = SubtitleDisplayMode.AI_ONLY.code,
+                geminiTriggerWords = 6
+            )
+        }
+        val firstBatchGate = CompletableDeferred<AiRefineResult>()
+        val aiCallCount = AtomicInteger(0)
+        val fastOkGate = CompletableDeferred<String>()
+
+        val pipeline = TranslationPipeline(
+            scope = backgroundScope,
+            initialLanguage = SourceLanguage.ENGLISH,
+            fastTranslateOverride = { text, _ ->
+                when (text) {
+                    "Ok." -> fastOkGate.await()
+                    "Hey." -> "Này."
+                    else -> "ML:$text"
+                }
+            },
+            accurateTranslateOverride = { _, _ -> null },
+            accurateBatchOverride = { _, _ -> emptyMap() },
+            refineBatchOverride = { _, targets, _ ->
+                val callNum = aiCallCount.incrementAndGet()
+                if (callNum == 1) {
+                    firstBatchGate.await()
+                } else {
+                    AiRefineResult.Success(targets.associate { it.id to "AI: ${it.sourceText}" })
+                }
+            },
+            cooldownRemainingOverride = { 0L },
+            isAiRefineAvailableOverride = { true }
+        )
+        val coordinator = LiveCaptionCoordinator(
+            scope = backgroundScope,
+            translationPipeline = pipeline,
+            isLiveCaptionActive = { true },
+            onUpdateOverlayBounds = {}
+        )
+
+        // 1. Câu hoàn tất đầu tiên bắt đầu gọi AI (đang in-flight, 6 từ >= ngưỡng 6 từ)
+        coordinator.handleCaptionData(CaptionData("Where are we going right now?", Rect()), skipDebounce = false)
+        runCurrent()
+        assertEquals(1, aiCallCount.get())
+
+        // 2. Các khung kế tiếp khi người nói bắt đầu câu mới vẫn chứa câu cũ -> KHÔNG được đẩy lặp vào AI
+        coordinator.handleCaptionData(CaptionData("Where are we going right now?\nWe", Rect()), skipDebounce = false)
+        coordinator.handleCaptionData(CaptionData("Where are we going right now?\nWe should", Rect()), skipDebounce = false)
+        runCurrent()
+
+        firstBatchGate.complete(AiRefineResult.Success(mapOf(0 to "AI: Ta đang đi đâu?")))
+        runCurrent()
+        assertEquals(1, aiCallCount.get())
+        assertEquals("AI: Ta đang đi đâu?", pipeline.subtitle.value.translatedText)
+
+        // 3. Câu ngắn "Ok." đang dịch chậm -> khung mới đẩy mất "Ok." và thêm "Hey." -> hủy job cũ nhưng "Ok." vẫn phải được dịch lại từ lịch sử
+        coordinator.handleCaptionData(CaptionData("Ok.", Rect()), skipDebounce = false)
+        runCurrent()
+        coordinator.handleCaptionData(CaptionData("Hey.", Rect()), skipDebounce = false)
+        fastOkGate.complete("Được.")
+        runCurrent()
+        assertEquals("AI: Ta đang đi đâu? Được. Này.", pipeline.subtitle.value.translatedText)
+
+        // 4. Đóng Live Caption khi có câu AI đang chạy -> kết quả AI về trễ KHÔNG được làm sống lại phụ đề đã xóa
+        val lateGate = CompletableDeferred<AiRefineResult>()
+        val latePipeline = TranslationPipeline(
+            scope = backgroundScope,
+            initialLanguage = SourceLanguage.ENGLISH,
+            fastTranslateOverride = { _, _ -> null },
+            refineBatchOverride = { _, _, _ -> lateGate.await() },
+            cooldownRemainingOverride = { 0L },
+            isAiRefineAvailableOverride = { true }
+        )
+        val lateCoordinator = LiveCaptionCoordinator(
+            scope = backgroundScope,
+            translationPipeline = latePipeline,
+            isLiveCaptionActive = { true },
+            onUpdateOverlayBounds = {}
+        )
+        lateCoordinator.handleCaptionData(CaptionData("Don't forget to bring the keys.", Rect()), skipDebounce = false)
+        runCurrent()
+        lateCoordinator.handleCaptionData(CaptionData("", Rect(), isVisible = false), skipDebounce = true)
+        runCurrent()
+        assertEquals("", latePipeline.subtitle.value.translatedText)
+
+        lateGate.complete(AiRefineResult.Success(mapOf(0 to "AI: Đừng quên chìa khóa.")))
+        runCurrent()
+        assertEquals("", latePipeline.subtitle.value.translatedText)
+
+        latePipeline.close()
+        pipeline.close()
+    }
+
+    @Test
+    fun `switching from non-AI or unsettled Hybrid cache to AI_ONLY never deadlocks subsequent subtitles`() = runTest {
+        // 1. Bắt đầu ở chế độ tắt AI -> câu 1 được cache từ ML Kit và chốt ngay (isSettled = true)
+        SettingsRepository.resetForTest(
+            SubtitleSettings(
+                movieMode = true,
+                aiRefineEnabled = false,
+                subtitleDisplayModeCode = SubtitleDisplayMode.HYBRID.code,
+                geminiTriggerWords = 10
+            ),
+            quotaDate = "2026-12-26"
+        )
+        var aiAvailable = false
+        val aiBatchGate = CompletableDeferred<AiRefineResult>()
+        val aiTargetsSeen = CopyOnWriteArrayList<String>()
+
+        val pipeline = TranslationPipeline(
+            scope = backgroundScope,
+            initialLanguage = SourceLanguage.ENGLISH,
+            fastTranslateOverride = { text, _ ->
+                when (text) {
+                    "First cached offline sentence." -> "Câu một dịch offline."
+                    "Second sentence pending AI." -> "Câu hai dịch nháp ML."
+                    else -> "ML:$text"
+                }
+            },
+            accurateTranslateOverride = { _, _ -> null },
+            refineBatchOverride = { _, targets, _ ->
+                targets.forEach { aiTargetsSeen.add(it.sourceText) }
+                if (targets.any { it.sourceText == "Second sentence pending AI." } && !aiBatchGate.isCompleted) {
+                    aiBatchGate.await()
+                } else {
+                    AiRefineResult.Success(targets.associate { it.id to "AI: ${it.sourceText}" })
+                }
+            },
+            cooldownRemainingOverride = { 0L },
+            isAiRefineAvailableOverride = { aiAvailable }
+        )
+        val coordinator = LiveCaptionCoordinator(
+            scope = backgroundScope,
+            translationPipeline = pipeline,
+            isLiveCaptionActive = { true },
+            onUpdateOverlayBounds = {}
+        )
+
+        coordinator.handleCaptionData(
+            CaptionData("First cached offline sentence.", Rect()),
+            skipDebounce = true
+        )
+        runCurrent()
+        assertEquals("Câu một dịch offline.", pipeline.subtitle.value.translatedText)
+
+        // 2. Bật AI (Hybrid) -> câu 2 được ML Kit cache (isSettled = false) nhưng AI chưa kịp trả về
+        aiAvailable = true
+        SettingsRepository.update(persist = false) {
+            it.copy(
+                aiRefineEnabled = true,
+                subtitleDisplayModeCode = SubtitleDisplayMode.HYBRID.code,
+                geminiTriggerWords = 15
+            )
+        }
+        coordinator.handleCaptionData(
+            CaptionData("First cached offline sentence.\nSecond sentence pending AI.", Rect()),
+            skipDebounce = true
+        )
+        runCurrent()
+
+        // Hủy timer lô cũ để mô phỏng câu 2 đã nằm trong cache chưa settle trước khi chuyển sang 100% AI
+        pipeline.cancelAiBatchTimer()
+        SettingsRepository.update(persist = false) {
+            it.copy(
+                subtitleDisplayModeCode = SubtitleDisplayMode.AI_ONLY.code,
+                geminiTriggerWords = 8
+            )
+        }
+        aiBatchGate.complete(AiRefineResult.Success(mapOf(0 to "AI: Câu hai đã chốt.")))
+
+        // 3. Khung mới tới ở chế độ 100% AI kèm câu 3 -> câu 1 không chặn, câu 2 chưa settle phải được đẩy AI, câu 3 hiện tiếp bình thường
+        coordinator.handleCaptionData(
+            CaptionData("First cached offline sentence.\nSecond sentence pending AI.\nThird brand new sentence.", Rect()),
+            skipDebounce = false
+        )
+        advanceTimeBy(1_500L)
+        runCurrent()
+
+        val aiOnlySpans = TranslationPipeline.buildRollingDisplaySpans(
+            pipeline.subtitle.value.segments,
+            aiOnlyMode = true
+        )
+        assertEquals(
+            listOf(
+                FormattedSubtitleSpan(
+                    "Câu một dịch offline. AI: Second sentence pending AI. AI: Third brand new sentence.",
+                    isSettled = true
+                )
+            ),
+            aiOnlySpans
+        )
+        assertTrue(aiTargetsSeen.contains("Second sentence pending AI."))
+        assertTrue(aiTargetsSeen.contains("Third brand new sentence."))
+
+        pipeline.close()
+    }
+
+    @Test
+    fun `AI_ONLY Live Caption cuts and flushes completed sentence 1 immediately when sentence 1 plus draft 2 hits word threshold while waiting for full long sentence`() = runTest {
+        SettingsRepository.resetForTest(
+            SubtitleSettings(
+                movieMode = true,
+                aiRefineEnabled = true,
+                subtitleDisplayModeCode = SubtitleDisplayMode.AI_ONLY.code,
+                geminiTriggerWords = 10
+            ),
+            quotaDate = "2026-12-26"
+        )
+        val flushedBatches = CopyOnWriteArrayList<List<String>>()
+        val pipeline = TranslationPipeline(
+            scope = backgroundScope,
+            initialLanguage = SourceLanguage.ENGLISH,
+            fastTranslateOverride = { _, _ -> null },
+            refineBatchOverride = { _, targets, _ ->
+                flushedBatches.add(targets.map { it.sourceText })
+                AiRefineResult.Success(targets.associate { it.id to "AI: ${it.sourceText}" })
+            },
+            cooldownRemainingOverride = { 0L },
+            isAiRefineAvailableOverride = { true }
+        )
+        val coordinator = LiveCaptionCoordinator(
+            scope = backgroundScope,
+            translationPipeline = pipeline,
+            isLiveCaptionActive = { true },
+            onUpdateOverlayBounds = {}
+        )
+
+        // 1. Câu 1 có 8 từ (< ngưỡng 10 từ) -> chưa gọi Gemini ngay ở 0ms
+        coordinator.handleCaptionData(
+            CaptionData("One two three four five six seven eight.", Rect()),
+            skipDebounce = false
+        )
+        runCurrent()
+        assertEquals(0, flushedBatches.size)
+
+        // 2. Câu 2 mới đang nói dở 2 từ ("Nine ten") -> 8 + 2 = 10 >= 10 -> cắt ngay câu 1 đẩy lên Gemini (0ms), không cắt câu 2
+        coordinator.handleCaptionData(
+            CaptionData("One two three four five six seven eight.\nNine ten", Rect()),
+            skipDebounce = false
+        )
+        runCurrent()
+        assertEquals(listOf(listOf("One two three four five six seven eight.")), flushedBatches)
+
+        // 3. Một câu duy nhất dài > 10 từ nhưng chưa kết thúc -> vẫn đợi trọn câu, không cắt ngang giữa chừng
+        coordinator.handleCaptionData(
+            CaptionData("Nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen", Rect()),
+            skipDebounce = false
+        )
+        advanceTimeBy(800L)
+        runCurrent()
+        assertEquals(1, flushedBatches.size)
+
+        // 4. Khi câu dài 11 từ kết thúc -> đẩy ngay trọn câu lên Gemini (0ms)
+        coordinator.handleCaptionData(
+            CaptionData("Nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen.", Rect()),
+            skipDebounce = false
+        )
+        runCurrent()
+        assertEquals(2, flushedBatches.size)
+        assertEquals(
+            listOf("Nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen."),
+            flushedBatches[1]
+        )
+
         pipeline.close()
     }
 }

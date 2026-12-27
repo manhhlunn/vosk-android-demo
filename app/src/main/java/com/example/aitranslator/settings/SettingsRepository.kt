@@ -16,10 +16,7 @@ import java.util.Locale
 data class SubtitleSettings(
     val textSize: Float = 20f,
     val bgOpacity: Float = 0.55f,
-    val originalColor: Long = 0xFFFFFF00, // Yellow
-    val draftColor: Long = 0xFFCCCCCC,    // LightGray
     val finalColor: Long = 0xFFFFFFFF,    // White
-    val showOriginalText: Boolean = true,
     val captionX: Int = 0,
     val captionY: Int = 100,
     val ocrX: Int = 200,
@@ -29,11 +26,18 @@ data class SubtitleSettings(
     val movieMode: Boolean = true,
     val movieGenreCode: String = MovieGenre.CASUAL.code,
     val movieContextNote: String = "",
-    val aiSpeedCode: String = AiSpeedProfile.BALANCED.code,
-    val maxSubtitleLines: Int = 2,
-    val centerSubtitleText: Boolean = true,
+    val geminiTriggerWords: Int = SettingsRepository.DEFAULT_GEMINI_TRIGGER_WORDS,
+    val geminiBatchSize: Int = SettingsRepository.DEFAULT_GEMINI_BATCH_SIZE,
+    val geminiIdleFlushMs: Long = SettingsRepository.DEFAULT_GEMINI_IDLE_FLUSH_MS,
+    val geminiCountDraftTowardsWords: Boolean = SettingsRepository.DEFAULT_GEMINI_COUNT_DRAFT,
+    val localTriggerWords: Int = SettingsRepository.DEFAULT_LOCAL_TRIGGER_WORDS,
+    val localBatchSize: Int = SettingsRepository.DEFAULT_LOCAL_BATCH_SIZE,
+    val localIdleFlushMs: Long = SettingsRepository.DEFAULT_LOCAL_IDLE_FLUSH_MS,
+    val localCountDraftTowardsWords: Boolean = SettingsRepository.DEFAULT_LOCAL_COUNT_DRAFT,
+    val maxSubtitleLines: Int = 3,
     val textOutlineEnabled: Boolean = true,
     val liveCaptionDisplayStyleCode: String = LiveCaptionDisplayStyle.ADJACENT.code,
+    val subtitleDisplayModeCode: String = SubtitleDisplayMode.HYBRID.code,
     val aiRefineEnabled: Boolean = true,
     val aiProviderModeCode: String = AiProviderMode.GEMINI_ONLY.code,
     val localLlmModelId: String = LocalLlmModelCatalog.DEFAULT_MODEL_ID,
@@ -58,9 +62,6 @@ data class SubtitleSettings(
     val movieGenre: MovieGenre
         get() = MovieGenre.fromCode(movieGenreCode)
 
-    val aiSpeedProfile: AiSpeedProfile
-        get() = AiSpeedProfile.fromCode(aiSpeedCode)
-
     val aiProviderMode: AiProviderMode
         get() = AiProviderMode.fromCode(aiProviderModeCode)
 
@@ -69,6 +70,9 @@ data class SubtitleSettings(
 
     val liveCaptionDisplayStyle: LiveCaptionDisplayStyle
         get() = LiveCaptionDisplayStyle.fromCode(liveCaptionDisplayStyleCode)
+
+    val subtitleDisplayMode: SubtitleDisplayMode
+        get() = SubtitleDisplayMode.fromCode(subtitleDisplayModeCode)
 
     val useTechGlossary: Boolean
         get() = !movieMode || movieGenre == MovieGenre.TECH_DOC
@@ -102,6 +106,15 @@ object SettingsRepository {
     private const val SECRETS_PREFS_NAME = "subtitle_secrets"
 
     const val DEFAULT_GEMINI_MODEL = "gemini-3.1-flash-lite"
+    const val DEFAULT_GEMINI_TRIGGER_WORDS = 10
+    const val DEFAULT_GEMINI_BATCH_SIZE = 4
+    const val DEFAULT_GEMINI_IDLE_FLUSH_MS = 1_100L
+    const val DEFAULT_GEMINI_COUNT_DRAFT = true
+
+    const val DEFAULT_LOCAL_TRIGGER_WORDS = 12
+    const val DEFAULT_LOCAL_BATCH_SIZE = 2
+    const val DEFAULT_LOCAL_IDLE_FLUSH_MS = 150L
+    const val DEFAULT_LOCAL_COUNT_DRAFT = false
     val DEFAULT_GEMINI_MODELS = listOf(
         "gemini-3.1-flash-lite",
         "gemini-3.5-flash-lite",
@@ -309,10 +322,7 @@ object SettingsRepository {
         val loaded = SubtitleSettings(
             textSize = p.getFloat("textSize", 20f),
             bgOpacity = p.getFloat("bgOpacity", 0.55f),
-            originalColor = p.getLong("originalColor", 0xFFFFFF00),
-            draftColor = p.getLong("draftColor", 0xFFCCCCCC),
             finalColor = p.getLong("finalColor", 0xFFFFFFFF),
-            showOriginalText = p.getBoolean("showOriginalText", true),
             captionX = p.getInt("captionX", 0),
             captionY = p.getInt("captionY", 100),
             ocrX = p.getInt("ocrX", 200),
@@ -322,12 +332,21 @@ object SettingsRepository {
             movieMode = p.getBoolean("movieMode", true),
             movieGenreCode = MovieGenre.fromCode(p.getString("movieGenreCode", null)).code,
             movieContextNote = p.getString("movieContextNote", "") ?: "",
-            aiSpeedCode = AiSpeedProfile.fromCode(p.getString("aiSpeedCode", null)).code,
-            maxSubtitleLines = p.getInt("maxSubtitleLines", 2).coerceIn(2, 4),
-            centerSubtitleText = p.getBoolean("centerSubtitleText", true),
+            geminiTriggerWords = p.getInt("geminiTriggerWords", DEFAULT_GEMINI_TRIGGER_WORDS).coerceIn(6, 30),
+            geminiBatchSize = p.getInt("geminiBatchSize", DEFAULT_GEMINI_BATCH_SIZE).coerceIn(2, 6),
+            geminiIdleFlushMs = p.getLong("geminiIdleFlushMs", DEFAULT_GEMINI_IDLE_FLUSH_MS).coerceIn(500L, 3_000L),
+            geminiCountDraftTowardsWords = p.getBoolean("geminiCountDraftTowardsWords", DEFAULT_GEMINI_COUNT_DRAFT),
+            localTriggerWords = p.getInt("localTriggerWords", DEFAULT_LOCAL_TRIGGER_WORDS).coerceIn(6, 24),
+            localBatchSize = p.getInt("localBatchSize", DEFAULT_LOCAL_BATCH_SIZE).coerceIn(1, 4),
+            localIdleFlushMs = p.getLong("localIdleFlushMs", DEFAULT_LOCAL_IDLE_FLUSH_MS).coerceIn(50L, 1_500L),
+            localCountDraftTowardsWords = p.getBoolean("localCountDraftTowardsWords", DEFAULT_LOCAL_COUNT_DRAFT),
+            maxSubtitleLines = p.getInt("maxSubtitleLines", 3).coerceIn(2, 4),
             textOutlineEnabled = p.getBoolean("textOutlineEnabled", true),
             liveCaptionDisplayStyleCode = LiveCaptionDisplayStyle.fromCode(
                 p.getString("liveCaptionDisplayStyleCode", null)
+            ).code,
+            subtitleDisplayModeCode = SubtitleDisplayMode.fromCode(
+                p.getString("subtitleDisplayModeCode", null)
             ).code,
             aiRefineEnabled = p.getBoolean("aiRefineEnabled", true),
             aiProviderModeCode = AiProviderMode.fromCode(p.getString("aiProviderModeCode", null)).code,
@@ -414,10 +433,7 @@ object SettingsRepository {
         prefs?.edit {
             putFloat("textSize", newSettings.textSize)
             putFloat("bgOpacity", newSettings.bgOpacity)
-            putLong("originalColor", newSettings.originalColor)
-            putLong("draftColor", newSettings.draftColor)
             putLong("finalColor", newSettings.finalColor)
-            putBoolean("showOriginalText", newSettings.showOriginalText)
             putInt("captionX", newSettings.captionX)
             putInt("captionY", newSettings.captionY)
             putInt("ocrX", newSettings.ocrX)
@@ -427,11 +443,18 @@ object SettingsRepository {
             putBoolean("movieMode", newSettings.movieMode)
             putString("movieGenreCode", newSettings.movieGenreCode)
             putString("movieContextNote", newSettings.movieContextNote)
-            putString("aiSpeedCode", newSettings.aiSpeedCode)
+            putInt("geminiTriggerWords", newSettings.geminiTriggerWords.coerceIn(6, 30))
+            putInt("geminiBatchSize", newSettings.geminiBatchSize.coerceIn(2, 6))
+            putLong("geminiIdleFlushMs", newSettings.geminiIdleFlushMs.coerceIn(500L, 3_000L))
+            putBoolean("geminiCountDraftTowardsWords", newSettings.geminiCountDraftTowardsWords)
+            putInt("localTriggerWords", newSettings.localTriggerWords.coerceIn(6, 24))
+            putInt("localBatchSize", newSettings.localBatchSize.coerceIn(1, 4))
+            putLong("localIdleFlushMs", newSettings.localIdleFlushMs.coerceIn(50L, 1_500L))
+            putBoolean("localCountDraftTowardsWords", newSettings.localCountDraftTowardsWords)
             putInt("maxSubtitleLines", newSettings.maxSubtitleLines.coerceIn(2, 4))
-            putBoolean("centerSubtitleText", newSettings.centerSubtitleText)
             putBoolean("textOutlineEnabled", newSettings.textOutlineEnabled)
             putString("liveCaptionDisplayStyleCode", newSettings.liveCaptionDisplayStyleCode)
+            putString("subtitleDisplayModeCode", newSettings.subtitleDisplayModeCode)
             putBoolean("aiRefineEnabled", newSettings.aiRefineEnabled)
             putString("aiProviderModeCode", newSettings.aiProviderModeCode)
             putString("localLlmModelId", newSettings.localLlmModelId)

@@ -128,8 +128,8 @@ class LiveCaptionAccessibilityService : AccessibilityService() {
          */
         internal fun extractSmartChunk(
             fullText: String,
-            maxSentences: Int = 4,
-            maxChars: Int = 450
+            maxSentences: Int = 12,
+            maxChars: Int = 900
         ): String {
             if (fullText.isBlank()) return ""
 
@@ -204,6 +204,9 @@ class LiveCaptionAccessibilityService : AccessibilityService() {
         }
         if (BuildConfig.DEBUG) {
             Log.i(TAG, "✅ LiveCaptionAccessibilityService connected")
+        }
+        if (LiveCaptionBridge.isActive) {
+            triggerWindowScanAsync()
         }
     }
 
@@ -315,7 +318,7 @@ class LiveCaptionAccessibilityService : AccessibilityService() {
             }
 
             val fullRawText = cleanCollectedLines(collectedLines)
-            val latestCleanText = extractSmartChunk(fullText = fullRawText, maxSentences = 4)
+            val latestCleanText = extractSmartChunk(fullText = fullRawText, maxSentences = 12, maxChars = 900)
 
             if (latestCleanText.isNotEmpty()) {
                 if (hideScheduled) {

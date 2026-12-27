@@ -1,6 +1,8 @@
 package com.example.aitranslator.translation
 
 import android.util.Log
+import com.example.aitranslator.settings.MovieGenre
+import com.example.aitranslator.settings.SettingsRepository
 import com.example.aitranslator.settings.SourceLanguage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -77,13 +79,14 @@ class GoogleHttpTranslator {
     suspend fun translate(
         text: String,
         sourceLanguage: SourceLanguage,
-        includeTechRules: Boolean
+        includeTechRules: Boolean,
+        movieGenre: MovieGenre? = SettingsRepository.settings.value.movieGenre
     ): String? = withContext(Dispatchers.IO) {
         if (text.isBlank()) return@withContext null
         val raw = executeHttpTranslate(text, sourceLanguage) ?: return@withContext null
         if (!isValidVietnamese(text, raw)) return@withContext null
         val polished = if (sourceLanguage == SourceLanguage.ENGLISH) {
-            TechGlossary.postprocessTranslation(text, raw, includeTechRules = includeTechRules)
+            TechGlossary.postprocessTranslation(text, raw, includeTechRules = includeTechRules, genre = movieGenre)
         } else {
             raw.trim()
         }
@@ -93,11 +96,12 @@ class GoogleHttpTranslator {
     suspend fun translateBatch(
         lines: List<String>,
         sourceLanguage: SourceLanguage,
-        includeTechRules: Boolean
+        includeTechRules: Boolean,
+        movieGenre: MovieGenre? = SettingsRepository.settings.value.movieGenre
     ): Map<Int, String> = withContext(Dispatchers.IO) {
         if (lines.isEmpty()) return@withContext emptyMap()
         if (lines.size == 1) {
-            val single = translate(lines[0], sourceLanguage, includeTechRules)
+            val single = translate(lines[0], sourceLanguage, includeTechRules, movieGenre)
             return@withContext if (single != null) mapOf(0 to single) else emptyMap()
         }
 
@@ -112,7 +116,7 @@ class GoogleHttpTranslator {
             val raw = splitLines[i]
             if (!isValidVietnamese(src, raw)) continue
             val polished = if (sourceLanguage == SourceLanguage.ENGLISH) {
-                TechGlossary.postprocessTranslation(src, raw, includeTechRules = includeTechRules)
+                TechGlossary.postprocessTranslation(src, raw, includeTechRules = includeTechRules, genre = movieGenre)
             } else {
                 raw
             }

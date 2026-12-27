@@ -37,111 +37,72 @@ enum class MovieGenre(
         code = "casual",
         displayName = "Đời thường / Hội thoại tự nhiên",
         subtitle = "Xưng hô linh hoạt theo quan hệ (anh/em, tôi/cậu, mày/tao)",
-        promptGuidance = "Use natural modern conversational Vietnamese (anh/em, tôi/cậu, mày/tao, ông/tôi depending on speaker relationship and emotion)."
+        promptGuidance = "Natural modern Vietnamese speech (anh/em, tôi/cậu, mày/tao, ông/tôi based on relationship and emotion). Prefer spoken phrasing and idioms over stiff textbook wording (avoid robotic 'tôi/bạn' between close people)."
     ),
     MULTI_SPEAKER(
         code = "multi_speaker",
         displayName = "Hội thoại nhóm / 2–3+ người",
         subtitle = "Tách rõ lượt nói, giữ chuẩn xưng hô từng cặp nhân vật",
-        promptGuidance = "Multi-character dialogue (2-3+ speakers): clearly distinguish speaker turns (preserve '- '), infer who is addressing whom from CONTEXT, and keep each pair's Vietnamese pronouns (anh/em, cậu/tớ, ông/tôi, mày/tao, cô/chú) strictly consistent without mixing speakers."
+        promptGuidance = "Multi-character dialogue (2-3+ speakers): clearly distinguish speaker turns (preserve '- '), infer who addresses whom from CONTEXT, and keep each pair's Vietnamese pronouns (anh/em, cậu/tớ, ông/tôi, mày/tao, cô/chú) strictly consistent without mixing speakers."
     ),
     ACTION_CRIME(
         code = "action",
         displayName = "Hành động / Hình sự / Băng đảng",
         subtitle = "Gọn, sắc, khẩu ngữ mạnh (mày/tao, ông/tôi, sếp, đại ca)",
-        promptGuidance = "Action/crime/thriller tone: punchy, terse, high-tension Vietnamese subtitles. Use gritty colloquial pronouns (mày/tao, ông/tôi, sếp/tôi, đại ca/em, hắn/gã) and natural street slang or tactical commands."
+        promptGuidance = "Action/crime/thriller tone: punchy, terse, high-tension Vietnamese subtitles. Use gritty colloquial pronouns (mày/tao, ông/tôi, sếp/tôi, đại ca/em, hắn/gã) and authentic police/tactical/street terms (backup=chi viện, freeze=đứng yên, copy that=rõ rồi, wire=máy nghe lén, snitch=kẻ chỉ điểm, stand down=rút lui/hạ vũ khí)."
     ),
     ROMANCE_FAMILY(
         code = "romance",
         displayName = "Tình cảm / Gia đình / Tâm lý",
         subtitle = "Ấm áp, giàu cảm xúc (anh/em, bố mẹ/con, chị/em, cháu/bác)",
-        promptGuidance = "Romance/family/drama tone: warm, emotionally nuanced Vietnamese subtitles. Use affectionate or family-accurate pronouns (anh/em, mình/em, bố/mẹ/con, ông/bà/cháu, chị/em) matching intimacy and mood."
+        promptGuidance = "Romance/family/drama tone: warm, emotionally nuanced Vietnamese subtitles. Use intimate or family-accurate pronouns (anh/em, mình/em, bố/mẹ/con, ông/bà/cháu, chị/em), soft particles (nhé, đi, mà, đấy) fitting the emotion, and never cold 'tôi/bạn' for lovers or family."
     ),
     COMEDY_SITCOM(
         code = "comedy",
         displayName = "Hài hước / Sitcom / Talkshow",
         subtitle = "Dí dỏm, bắt nhịp tự nhiên, dịch chơi chữ theo ý",
-        promptGuidance = "Comedy/sitcom/talkshow tone: witty, lively, playful Vietnamese subtitles. Adapt jokes, sarcasm, banter, and wordplay into natural Vietnamese humor rather than literal translation; use relaxed pronouns (cậu/tớ, mày/tao, ông/bà, anh/em)."
+        promptGuidance = "Comedy/sitcom/talkshow tone: witty, lively, playful Vietnamese subtitles. Adapt sarcasm, deadpan jokes, banter, and wordplay into natural Vietnamese humor rather than literal translation; use relaxed pronouns (cậu/tớ, mày/tao, ông/bà, anh/em) and crisp comic timing."
     ),
     HORROR_MYSTERY(
         code = "horror",
         displayName = "Kinh dị / Trinh thám / Bí ẩn",
         subtitle = "Căng thẳng, dè chừng, thuật ngữ điều tra sắc gọn",
-        promptGuidance = "Horror/mystery/detective tone: suspenseful, eerie, tightly paced Vietnamese subtitles. Use tense, cautious phrasing, sharp investigative terms, and natural pronouns (tôi/anh, cậu/tôi, hắn/nó, mày/tao in panic)."
+        promptGuidance = "Horror/mystery/detective tone: suspenseful, eerie, tightly paced Vietnamese subtitles. Use sharp investigative terms (alibi=chứng cứ ngoại phạm, suspect=nghi phạm, lead=manh mối, autopsy=khám nghiệm tử thi) and tense pronouns (tôi/anh, cậu/tôi, hắn/nó, mày/tao in panic)."
     ),
     SCI_FI_FANTASY(
         code = "scifi",
         displayName = "Viễn tưởng / Giả tưởng (Sci-Fi)",
         subtitle = "Nhất quán thuật ngữ sci-fi/ma thuật, giọng chiến thuật/trang trọng",
-        promptGuidance = "Sci-fi/fantasy tone: vivid, immersive Vietnamese subtitles. Keep sci-fi/magic/military terminology consistent across lines and use fitting formal or tactical pronouns (tôi/ngài, chỉ huy/tôi, ta/ngươi, anh/tôi)."
+        promptGuidance = "Sci-fi/fantasy tone: vivid, immersive Vietnamese subtitles. Keep sci-fi/magic/military terminology and proper nouns consistent across lines (preserve alien/tech proper names), and use fitting formal or tactical pronouns (tôi/ngài, chỉ huy/tôi, ta/ngươi, anh/tôi)."
     ),
     HISTORICAL(
         code = "historical",
         displayName = "Cổ trang / Kiếm hiệp / Cung đấu",
         subtitle = "Văn phong cổ điển (ta/ngươi, huynh/muội, bệ hạ/thần, tại hạ)",
-        promptGuidance = "Use historical/period-drama Vietnamese tone and pronouns (ta/ngươi, huynh/muội, sư huynh/sư muội, công tử/tiểu thư, bệ hạ/thần, tại hạ/các hạ) with dignified classical wording."
+        promptGuidance = "Historical/period-drama Vietnamese style: dignified classical Hán-Việt wording and era-accurate pronouns (ta/ngươi, huynh/muội, sư huynh/sư muội, công tử/tiểu thư, bệ hạ/thần, tại hạ/các hạ). Avoid modern slang."
     ),
     ANIME(
         code = "anime",
         displayName = "Anime / Học đường / Hoạt hình",
         subtitle = "Trẻ trung, biểu cảm (cậu/tớ, tiền bối/hậu bối, mày/tao)",
-        promptGuidance = "Use expressive youthful Vietnamese anime subtitle style (cậu/tớ, anh/em, tiền bối/hậu bối, thầy/em, mày/tao for close friends or rivals) with natural exclamations."
+        promptGuidance = "Expressive youthful Vietnamese anime subtitle style (cậu/tớ, anh/em, tiền bối/hậu bối, thầy/em, mày/tao for close friends or rivals) with natural exclamations, energetic cadence, and consistent character quirks."
     ),
     DOCUMENTARY_NEWS(
         code = "documentary",
         displayName = "Tài liệu / Phỏng vấn / Thời sự",
         subtitle = "Trang trọng, trung lập, chính xác (tôi/quý vị, ông/bà, chúng tôi)",
-        promptGuidance = "Documentary/interview/news tone: clear, accurate, objective Vietnamese subtitles. Use polite neutral pronouns (tôi/bạn, ông/bà, chúng tôi, quý vị) and preserve factual names, numbers, and domain terms faithfully."
+        promptGuidance = "Documentary/interview/news tone: clear, accurate, objective Vietnamese subtitles. Use polite neutral pronouns (tôi/bạn, ông/bà, chúng tôi, quý vị), preserve factual names, dates, numbers, and domain terms faithfully."
     ),
     TECH_DOC(
         code = "tech",
         displayName = "Công nghệ / Lập trình / AI",
         subtitle = "Giữ chuẩn thuật ngữ chuyên ngành (API, LLM, token, SDK...)",
-        promptGuidance = "Use clear, accurate Vietnamese (tôi/bạn) and preserve standard technical terms like API, LLM, token, prompt, AI, SDK."
+        promptGuidance = "Clear, accurate technical Vietnamese (tôi/bạn). Preserve standard English IT/AI terms (API, LLM, token, prompt, AI, SDK, model, agent, framework, deploy, cache, latency) instead of translating them literally."
     );
 
     companion object {
         fun fromCode(code: String?): MovieGenre =
             entries.firstOrNull { it.code.equals(code, ignoreCase = true) } ?: CASUAL
-    }
-}
-
-enum class AiSpeedProfile(
-    val code: String,
-    val displayName: String,
-    val buttonLabel: String,
-    val cooldownMs: Long,
-    val minBatchWaitMs: Long,
-    val fastBatchWaitMs: Long
-) {
-    FAST(
-        code = "fast",
-        displayName = "Mượt phim (~3s)",
-        buttonLabel = "Mượt phim\n(~3s)",
-        cooldownMs = 3_000L,
-        minBatchWaitMs = 1_000L,
-        fastBatchWaitMs = 350L
-    ),
-    BALANCED(
-        code = "balanced",
-        displayName = "Cân bằng (~9s)",
-        buttonLabel = "Cân bằng\n(~9s)",
-        cooldownMs = 9_000L,
-        minBatchWaitMs = 2_400L,
-        fastBatchWaitMs = 700L
-    ),
-    SAVER(
-        code = "saver",
-        displayName = "Tiết kiệm (~15s)",
-        buttonLabel = "Tiết kiệm\n(~15s)",
-        cooldownMs = 15_000L,
-        minBatchWaitMs = 4_000L,
-        fastBatchWaitMs = 800L
-    );
-
-    companion object {
-        fun fromCode(code: String?): AiSpeedProfile =
-            entries.firstOrNull { it.code.equals(code, ignoreCase = true) } ?: BALANCED
     }
 }
 
@@ -155,6 +116,19 @@ enum class LiveCaptionDisplayStyle(
     companion object {
         fun fromCode(code: String?): LiveCaptionDisplayStyle =
             entries.firstOrNull { it.code.equals(code, ignoreCase = true) } ?: ADJACENT
+    }
+}
+
+enum class SubtitleDisplayMode(
+    val code: String,
+    val displayName: String
+) {
+    HYBRID("hybrid", "Hybrid (Nhanh + AI)"),
+    AI_ONLY("ai_only", "100% AI");
+
+    companion object {
+        fun fromCode(code: String?): SubtitleDisplayMode =
+            entries.firstOrNull { it.code.equals(code, ignoreCase = true) } ?: HYBRID
     }
 }
 

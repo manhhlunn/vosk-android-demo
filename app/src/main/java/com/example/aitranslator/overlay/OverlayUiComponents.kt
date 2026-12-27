@@ -1,6 +1,9 @@
 package com.example.aitranslator.overlay
 
 import android.content.res.Configuration
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -12,6 +15,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -21,29 +25,84 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.aitranslator.BuildConfig
 import com.example.aitranslator.livecaption.LiveCaptionLogger
 import com.example.aitranslator.settings.LiveCaptionDisplayStyle
+import com.example.aitranslator.settings.SubtitleDisplayMode
 import com.example.aitranslator.settings.SubtitleSettings
 import com.example.aitranslator.settings.TranslationMode
 import com.example.aitranslator.translation.ActiveAiBackend
+import com.example.aitranslator.translation.FormattedSubtitleSpan
 import com.example.aitranslator.translation.ModelDownloadStatus
+import com.example.aitranslator.translation.SubtitleDisplaySegment
 import com.example.aitranslator.translation.SubtitleState
+import com.example.aitranslator.translation.TranslationPipeline
+
+internal const val SUBTITLE_LINE_HEIGHT_MULTIPLIER = 1.38f
+internal const val PENDING_SUBTITLE_ALPHA = 0.68f
+private const val ROLLING_SCROLL_ANIMATION_MS = 150
+
+internal fun computeRollingScrollTargetPx(
+    lineCount: Int,
+    visibleLines: Int,
+    lineTopProvider: (Int) -> Float
+): Float {
+    val safeVisible = visibleLines.coerceAtLeast(1)
+    if (lineCount <= safeVisible) return 0f
+    return lineTopProvider(lineCount - safeVisible).coerceAtLeast(0f)
+}
+
+internal fun shouldAnimateRollingScroll(
+    currentOffsetPx: Float,
+    targetOffsetPx: Float,
+    animateScroll: Boolean,
+    snapNextChange: Boolean
+): Boolean {
+    if (!animateScroll || snapNextChange) return false
+    // Chỉ cuộn mượt khi text mới đẩy dòng cũ lên; nếu câu cũ phía trên (đã khuất) co ngắn làm giảm offset
+    // thì snap tức thì để các dòng người dùng đang đọc đứng yên, không bị nảy lên rồi trượt xuống.
+    return targetOffsetPx > currentOffsetPx
+}
+
+private fun buildStyledSubtitleString(
+    spans: List<FormattedSubtitleSpan>,
+    baseColor: Color,
+    alphaScale: Float = 1f
+): AnnotatedString = buildAnnotatedString {
+    for (span in spans) {
+        val factor = if (span.isSettled) 1f else PENDING_SUBTITLE_ALPHA
+        val effectiveAlpha = (baseColor.alpha * factor * alphaScale).coerceIn(0f, 1f)
+        withStyle(SpanStyle(color = baseColor.copy(alpha = effectiveAlpha))) {
+            append(span.text)
+        }
+    }
+}
 
 @Composable
 internal fun SubtitleOverlayContent(
@@ -52,6 +111,7 @@ internal fun SubtitleOverlayContent(
     currentMode: TranslationMode,
     modelStatus: ModelDownloadStatus,
     activeAiBackend: ActiveAiBackend = ActiveAiBackend.NONE,
+    isAiRefineAvailable: Boolean = true,
     isLiveCaptionPinned: Boolean,
     isTouchLocked: Boolean,
     isOcrPaused: Boolean,
@@ -71,9 +131,11 @@ internal fun SubtitleOverlayContent(
 
     val isLiveCaption = currentMode == TranslationMode.LIVE_CAPTION
     val isOcr = currentMode == TranslationMode.OCR
+    val isRollingMode = isLiveCaption || currentMode == TranslationMode.AUDIO
     val isFullCover = isLiveCaption &&
         !isLiveCaptionPinned &&
         settings.liveCaptionDisplayStyle == LiveCaptionDisplayStyle.FULL_COVER
+    val aiOnlyMode = settings.subtitleDisplayMode == SubtitleDisplayMode.AI_ONLY && isAiRefineAvailable
 
     val effectiveMaxLines = if (isLandscape) {
         minOf(settings.maxSubtitleLines, 2)
@@ -81,8 +143,23 @@ internal fun SubtitleOverlayContent(
         settings.maxSubtitleLines.coerceIn(2, 4)
     }
 
-    val hasVisibleText = subtitleState.translatedText.isNotBlank() ||
-        (!isLiveCaption && settings.showOriginalText && subtitleState.originalText.isNotBlank())
+    val effectiveSegments = remember(subtitleState.segments, subtitleState.translatedText, subtitleState.isDraft) {
+        if (subtitleState.segments.isNotEmpty()) {
+            subtitleState.segments
+        } else if (subtitleState.translatedText.isNotBlank()) {
+            listOf(SubtitleDisplaySegment(subtitleState.translatedText, isSettled = !subtitleState.isDraft))
+        } else {
+            emptyList()
+        }
+    }
+    val displaySpans = remember(effectiveSegments, aiOnlyMode) {
+        TranslationPipeline.buildRollingDisplaySpans(effectiveSegments, aiOnlyMode = aiOnlyMode)
+    }
+    val renderedPlainText = remember(displaySpans) {
+        displaySpans.joinToString("") { it.text }
+    }
+
+    val hasVisibleText = displaySpans.isNotEmpty()
     val showDownloadingHint = modelStatus is ModelDownloadStatus.Downloading
     val showLocalLoadingHint = activeAiBackend == ActiveAiBackend.LOCAL_LOADING
     val showLocalFallbackChip = !isTouchLocked &&
@@ -98,16 +175,15 @@ internal fun SubtitleOverlayContent(
         showLiveCaptionResnap ||
         showLockChip
 
-    // Ẩn nền khi không có chữ (tránh dải đen che phim ở cảnh im lặng)
+    // Ẩn nền khi không có chữ (tránh dải đen che phim ở cảnh im lặng hoặc đang chờ AI ở chế độ 100% AI)
     val bgColor = when {
         !hasVisibleText -> Color.Transparent
         isFullCover -> Color(0xFF121212).copy(alpha = settings.bgOpacity.coerceAtLeast(0.92f))
         else -> Color.Black.copy(alpha = settings.bgOpacity)
     }
 
-    val textAlign = if (settings.centerSubtitleText) TextAlign.Center else TextAlign.Start
-    val colAlignment = if (settings.centerSubtitleText) Alignment.CenterHorizontally else Alignment.Start
     val boxShape = RoundedCornerShape(if (isFullCover) 10.dp else 12.dp)
+    val textColor = Color(settings.finalColor)
 
     Box(
         modifier = Modifier
@@ -152,12 +228,12 @@ internal fun SubtitleOverlayContent(
                     else -> PaddingValues(0.dp)
                 }
             ),
-        contentAlignment = if (settings.centerSubtitleText) Alignment.Center else Alignment.BottomStart
+        contentAlignment = Alignment.TopStart
     ) {
         Column(
             modifier = Modifier.fillMaxWidth(),
-            horizontalAlignment = colAlignment,
-            verticalArrangement = Arrangement.Bottom
+            horizontalAlignment = Alignment.Start,
+            verticalArrangement = Arrangement.Top
         ) {
             if (showHeaderRow) {
                 Row(
@@ -221,86 +297,164 @@ internal fun SubtitleOverlayContent(
                 }
             }
 
-            if (!isLiveCaption && settings.showOriginalText && subtitleState.originalText.isNotBlank()) {
-                val originalLines = subtitleState.originalText
-                    .split("\n")
-                    .filter { it.isNotBlank() }
-                    .takeLast(minOf(2, effectiveMaxLines))
-                OutlinedSubtitleText(
-                    text = originalLines.joinToString("\n"),
-                    color = Color(settings.originalColor),
-                    fontSizeSp = settings.textSize * 0.7f,
-                    fontWeight = FontWeight.Normal,
-                    textAlign = textAlign,
-                    outlineEnabled = settings.textOutlineEnabled,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 4.dp)
-                )
-            }
-
             if (isLiveCaption && BuildConfig.DEBUG) {
-                LaunchedEffect(subtitleState.translatedText, effectiveMaxLines) {
-                    val lines = subtitleState.translatedText.split("\n").filter { it.isNotBlank() }
-                    val recentText = lines.takeLast(effectiveMaxLines).joinToString("\n")
-                    LiveCaptionLogger.logDisplayUpdate(recentText)
+                LaunchedEffect(renderedPlainText) {
+                    LiveCaptionLogger.logDisplayUpdate(renderedPlainText)
                 }
             }
 
-            if (subtitleState.translatedText.isNotBlank()) {
-                val recentLines = subtitleState.translatedText
-                    .split("\n")
-                    .filter { it.isNotBlank() }
-                    .takeLast(effectiveMaxLines)
-                val linePad = if (settings.movieMode) 2.5.dp else 1.5.dp
-                val baseFinalColor = Color(settings.finalColor)
-                val latestColor = when {
-                    !isLiveCaption && subtitleState.isDraft -> Color(settings.draftColor)
-                    isLiveCaption && subtitleState.hasDraftLastLine -> baseFinalColor.copy(alpha = 0.80f)
-                    else -> baseFinalColor
-                }
-                val previousColor = if (settings.movieMode) {
-                    baseFinalColor.copy(alpha = 0.72f)
+            if (hasVisibleText) {
+                if (isRollingMode) {
+                    RollingSubtitleTextBox(
+                        spans = displaySpans,
+                        visibleLines = effectiveMaxLines,
+                        color = textColor,
+                        fontSizeSp = settings.textSize,
+                        outlineEnabled = settings.textOutlineEnabled
+                    )
                 } else {
-                    baseFinalColor.copy(alpha = 0.86f)
+                    OutlinedSubtitleText(
+                        spans = displaySpans,
+                        color = textColor,
+                        fontSizeSp = settings.textSize,
+                        fontWeight = FontWeight.Medium,
+                        textAlign = TextAlign.Start,
+                        outlineEnabled = settings.textOutlineEnabled,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                 }
-                SubtitleLinesList(
-                    lines = recentLines,
-                    latestColor = latestColor,
-                    previousColor = previousColor,
-                    textSizeSp = settings.textSize,
-                    verticalPadding = linePad,
-                    textAlign = textAlign,
-                    outlineEnabled = settings.textOutlineEnabled
-                )
             }
         }
     }
 }
 
 @Composable
+fun RollingSubtitleTextBox(
+    spans: List<FormattedSubtitleSpan>,
+    visibleLines: Int,
+    color: Color,
+    fontSizeSp: Float,
+    outlineEnabled: Boolean,
+    modifier: Modifier = Modifier,
+    animateScroll: Boolean = true
+) {
+    val density = LocalDensity.current
+    val safeVisibleLines = visibleLines.coerceAtLeast(1)
+    val lineHeightSp = fontSizeSp * SUBTITLE_LINE_HEIGHT_MULTIPLIER
+    val lineHeightPx = with(density) { lineHeightSp.sp.toPx() }
+    val fixedHeightDp = with(density) { (lineHeightPx * safeVisibleLines).toDp() } + 2.dp
+
+    var measuredLayout by remember { mutableStateOf<Pair<TextLayoutResult, Float>?>(null) }
+    var lastAppliedConfig by remember { mutableStateOf<Pair<Int, Float>?>(null) }
+    val scrollOffset = remember { Animatable(0f) }
+
+    val layoutForCurrentFont = measuredLayout?.takeIf { it.second == fontSizeSp }?.first
+    val targetScrollPx = layoutForCurrentFont?.let { layout ->
+        computeRollingScrollTargetPx(
+            lineCount = layout.lineCount,
+            visibleLines = safeVisibleLines,
+            lineTopProvider = { idx -> layout.getLineTop(idx) }
+        )
+    } ?: 0f
+
+    val isEmpty = spans.isEmpty()
+    LaunchedEffect(isEmpty) {
+        if (isEmpty) {
+            measuredLayout = null
+            lastAppliedConfig = null
+            scrollOffset.snapTo(0f)
+        }
+    }
+
+    LaunchedEffect(targetScrollPx, animateScroll, safeVisibleLines, fontSizeSp, layoutForCurrentFont != null) {
+        if (layoutForCurrentFont == null) return@LaunchedEffect
+        val currentConfig = safeVisibleLines to fontSizeSp
+        val configChangedOrFirst = lastAppliedConfig != currentConfig
+        lastAppliedConfig = currentConfig
+        val shouldAnimate = shouldAnimateRollingScroll(
+            currentOffsetPx = scrollOffset.value,
+            targetOffsetPx = targetScrollPx,
+            animateScroll = animateScroll,
+            snapNextChange = configChangedOrFirst
+        )
+        if (!shouldAnimate) {
+            scrollOffset.snapTo(targetScrollPx)
+        } else {
+            scrollOffset.animateTo(
+                targetValue = targetScrollPx,
+                animationSpec = tween(
+                    durationMillis = ROLLING_SCROLL_ANIMATION_MS,
+                    easing = FastOutSlowInEasing
+                )
+            )
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(fixedHeightDp)
+            .clipToBounds(),
+        contentAlignment = Alignment.TopStart
+    ) {
+        OutlinedSubtitleText(
+            spans = spans,
+            color = color,
+            fontSizeSp = fontSizeSp,
+            fontWeight = FontWeight.Medium,
+            textAlign = TextAlign.Start,
+            outlineEnabled = outlineEnabled,
+            onTextLayout = { layoutResult ->
+                measuredLayout = layoutResult to fontSizeSp
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .wrapContentHeight(align = Alignment.Top, unbounded = true)
+                .graphicsLayer {
+                    translationY = -scrollOffset.value
+                }
+        )
+    }
+}
+
+@Composable
 fun OutlinedSubtitleText(
-    text: String,
+    spans: List<FormattedSubtitleSpan>,
     color: Color,
     fontSizeSp: Float,
     fontWeight: FontWeight,
     textAlign: TextAlign,
     outlineEnabled: Boolean,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onTextLayout: (TextLayoutResult) -> Unit = {}
 ) {
     val density = LocalDensity.current
-    val lineHeight = (fontSizeSp * 1.32f).sp
+    val lineHeight = (fontSizeSp * SUBTITLE_LINE_HEIGHT_MULTIPLIER).sp
+    val lineHeightStyle = LineHeightStyle(
+        alignment = LineHeightStyle.Alignment.Center,
+        trim = LineHeightStyle.Trim.None
+    )
+    val fillAnnotated = remember(spans, color) {
+        buildStyledSubtitleString(spans = spans, baseColor = color, alphaScale = 1f)
+    }
     if (outlineEnabled) {
         val strokeWidthPx = 2.1f * density.density
+        val strokeAnnotated = remember(spans, color) {
+            buildStyledSubtitleString(
+                spans = spans,
+                baseColor = Color.Black.copy(alpha = color.alpha),
+                alphaScale = 0.92f
+            )
+        }
         Box(modifier = modifier) {
             Text(
-                text = text,
-                color = Color.Black.copy(alpha = (color.alpha * 0.92f).coerceIn(0f, 1f)),
+                text = strokeAnnotated,
                 fontSize = fontSizeSp.sp,
                 fontWeight = fontWeight,
                 lineHeight = lineHeight,
                 textAlign = textAlign,
                 style = TextStyle(
+                    lineHeightStyle = lineHeightStyle,
                     drawStyle = Stroke(
                         width = strokeWidthPx,
                         join = StrokeJoin.Round
@@ -309,13 +463,14 @@ fun OutlinedSubtitleText(
                 modifier = Modifier.fillMaxWidth()
             )
             Text(
-                text = text,
-                color = color,
+                text = fillAnnotated,
                 fontSize = fontSizeSp.sp,
                 fontWeight = fontWeight,
                 lineHeight = lineHeight,
                 textAlign = textAlign,
+                onTextLayout = onTextLayout,
                 style = TextStyle(
+                    lineHeightStyle = lineHeightStyle,
                     shadow = Shadow(
                         color = Color.Black.copy(alpha = (color.alpha * 0.85f).coerceIn(0f, 1f)),
                         offset = Offset(0f, 1.5f * density.density),
@@ -327,12 +482,13 @@ fun OutlinedSubtitleText(
         }
     } else {
         Text(
-            text = text,
-            color = color,
+            text = fillAnnotated,
             fontSize = fontSizeSp.sp,
             fontWeight = fontWeight,
             lineHeight = lineHeight,
             textAlign = textAlign,
+            onTextLayout = onTextLayout,
+            style = TextStyle(lineHeightStyle = lineHeightStyle),
             modifier = modifier.fillMaxWidth()
         )
     }
@@ -383,37 +539,5 @@ internal fun OcrSelectorOverlayContent(
                 .padding(8.dp)
                 .background(Color.Yellow, shape = RoundedCornerShape(4.dp))
         )
-    }
-}
-
-@Composable
-private fun SubtitleLinesList(
-    lines: List<String>,
-    latestColor: Color,
-    previousColor: Color,
-    textSizeSp: Float,
-    verticalPadding: Dp,
-    textAlign: TextAlign,
-    outlineEnabled: Boolean
-) {
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.Bottom,
-        horizontalAlignment = if (textAlign == TextAlign.Center) Alignment.CenterHorizontally else Alignment.Start
-    ) {
-        lines.forEachIndexed { index, lineText ->
-            val isLatest = index == lines.size - 1
-            OutlinedSubtitleText(
-                text = lineText,
-                color = if (isLatest) latestColor else previousColor,
-                fontSizeSp = textSizeSp,
-                fontWeight = if (isLatest) FontWeight.SemiBold else FontWeight.Normal,
-                textAlign = textAlign,
-                outlineEnabled = outlineEnabled,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = verticalPadding)
-            )
-        }
     }
 }

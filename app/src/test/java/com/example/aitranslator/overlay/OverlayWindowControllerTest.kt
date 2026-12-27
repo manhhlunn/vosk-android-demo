@@ -242,4 +242,48 @@ class OverlayWindowControllerTest {
         )
         assertEquals(380 to 400, expanded)
     }
+
+    @Test
+    fun `computeRollingScrollTargetPx stays at top until text exceeds visibleLines then pushes old lines up`() {
+        val lineHeight = 56f
+        val lineTops = { index: Int -> index * lineHeight }
+
+        assertEquals(0f, computeRollingScrollTargetPx(lineCount = 1, visibleLines = 3, lineTopProvider = lineTops), 0.01f)
+        assertEquals(0f, computeRollingScrollTargetPx(lineCount = 2, visibleLines = 3, lineTopProvider = lineTops), 0.01f)
+        assertEquals(0f, computeRollingScrollTargetPx(lineCount = 3, visibleLines = 3, lineTopProvider = lineTops), 0.01f)
+
+        // Khi tràn sang dòng 4 trong hộp 3 dòng -> đẩy đúng 1 dòng lên (lineTop[1])
+        assertEquals(56f, computeRollingScrollTargetPx(lineCount = 4, visibleLines = 3, lineTopProvider = lineTops), 0.01f)
+        // Khi có 6 dòng trong hộp 3 dòng -> hiển thị 3 dòng cuối (lineTop[3])
+        assertEquals(168f, computeRollingScrollTargetPx(lineCount = 6, visibleLines = 3, lineTopProvider = lineTops), 0.01f)
+    }
+
+    @Test
+    fun `shouldAnimateRollingScroll only animates upward pushes and snaps on shrink to prevent bounce`() {
+        assertTrue(
+            shouldAnimateRollingScroll(
+                currentOffsetPx = 56f,
+                targetOffsetPx = 112f,
+                animateScroll = true,
+                snapNextChange = false
+            )
+        )
+        // Câu cũ phía trên co ngắn làm targetOffset giảm -> snap tức thì, không trượt ngược
+        assertFalse(
+            shouldAnimateRollingScroll(
+                currentOffsetPx = 168f,
+                targetOffsetPx = 112f,
+                animateScroll = true,
+                snapNextChange = false
+            )
+        )
+        assertFalse(
+            shouldAnimateRollingScroll(
+                currentOffsetPx = 56f,
+                targetOffsetPx = 112f,
+                animateScroll = true,
+                snapNextChange = true
+            )
+        )
+    }
 }

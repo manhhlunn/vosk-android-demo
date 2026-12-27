@@ -36,6 +36,12 @@ class LocalLlmRefiner(
     private val closed = AtomicBoolean(false)
     private val nativeUnsupported = AtomicBoolean(!engineAdapter.isDeviceSupported())
 
+    @Volatile
+    private var lastSessionSignature: String? = null
+
+    @Volatile
+    private var lastRefinedTargetKeys: Set<String> = emptySet()
+
     private val _runtimeStatus = MutableStateFlow<LocalLlmRuntimeStatus>(
         if (nativeUnsupported.get()) {
             LocalLlmRuntimeStatus.UnsupportedDevice
@@ -54,6 +60,12 @@ class LocalLlmRefiner(
             !activeModelPathProvider().isNullOrBlank()
 
     override fun cooldownRemainingMs(): Long = 0L
+
+    override fun resetSession() {
+        lastSessionSignature = null
+        lastRefinedTargetKeys = emptySet()
+        engineAdapter.resetConversationCache()
+    }
 
     suspend fun warmUp(): Boolean {
         if (closed.get()) return false
@@ -77,6 +89,7 @@ class LocalLlmRefiner(
         // Hủy ngay suy luận đang chạy trước khi chờ khóa để không bị chặn tới 6s
         engineAdapter.cancelActiveGeneration()
         opMutex.withLock {
+            clearWarmSessionLocked()
             try {
                 engineAdapter.unload()
             } catch (e: Exception) {
@@ -89,7 +102,8 @@ class LocalLlmRefiner(
     override suspend fun refineDialogueBatch(
         context: List<AiContextPair>,
         targets: List<AiTargetItem>,
-        sourceLanguage: SourceLanguage
+        sourceLanguage: SourceLanguage,
+        onPartialResult: (suspend (id: Int, translated: String, engineTag: String) -> Unit)?
     ): AiRefineResult {
         if (targets.isEmpty() || closed.get()) return AiRefineResult.Skipped
         val settings = SettingsRepository.settings.value
@@ -107,14 +121,17 @@ class LocalLlmRefiner(
             return AiRefineResult.Skipped
         }
 
+        val movieGenre = settings.movieGenre
+        val trimmedNote = settings.movieContextNote.trim().take(160)
         val prompt = LocalLlmPromptBuilder.build(
             context = context,
             targets = targets,
             sourceLanguage = sourceLanguage,
-            movieGenre = settings.movieGenre,
-            customNote = settings.movieContextNote,
+            movieGenre = movieGenre,
+            customNote = trimmedNote,
             translationMode = settings.translationMode
         )
+        val sessionSignature = "${prompt.systemInstruction}\n$trimmedNote"
 
         return opMutex.withLock {
             if (closed.get() || nativeUnsupported.get()) return@withLock AiRefineResult.Skipped
@@ -125,20 +142,85 @@ class LocalLlmRefiner(
                     AiRefineResult.TransientFailure
                 }
 
-            try {
-                val rawOutput = engineAdapter.generate(
-                    systemInstruction = prompt.systemInstruction,
-                    userPrompt = prompt.userPrompt,
-                    maxOutputTokens = prompt.maxOutputTokens,
-                    timeoutMs = inferenceTimeoutMs
-                )
-                val parsed = LocalLlmOutputParser.parse(
-                    rawOutput = rawOutput,
+            val lastContextKey = context.lastOrNull { it.vietnamese.isNotBlank() }
+                ?.let { AiDialogueBatcher.normalizeCacheKey(it.sourceText) }
+            val hasContinuousHistory = lastContextKey != null && lastContextKey in lastRefinedTargetKeys
+            val continuationPrompt = LocalLlmPromptBuilder.buildContinuationUserPrompt(targets)
+            val estimatedContinuationTurnTokens = LiteRtLmEngineAdapter.estimateTurnTokens(
+                userPrompt = continuationPrompt,
+                maxOutputTokens = prompt.maxOutputTokens
+            )
+            val canReuseWarmKv = engineAdapter.canReuseConversation(
+                systemInstruction = prompt.systemInstruction,
+                estimatedNextTurnTokens = estimatedContinuationTurnTokens
+            ) &&
+                lastSessionSignature == sessionSignature &&
+                hasContinuousHistory
+
+            val effectiveUserPrompt = if (canReuseWarmKv) {
+                continuationPrompt
+            } else {
+                prompt.userPrompt
+            }
+
+            val streamParser = if (onPartialResult != null) {
+                IncrementalIndexedLineParser(
                     targets = targets,
                     sourceLanguage = sourceLanguage,
-                    includeTechRules = settings.useTechGlossary
+                    includeTechRules = settings.useTechGlossary,
+                    movieGenre = movieGenre
                 )
+            } else {
+                null
+            }
+            val streamedMap = linkedMapOf<Int, String>()
+
+            try {
+                val rawOutput = engineAdapter.generateStreaming(
+                    systemInstruction = prompt.systemInstruction,
+                    userPrompt = effectiveUserPrompt,
+                    maxOutputTokens = prompt.maxOutputTokens,
+                    timeoutMs = inferenceTimeoutMs,
+                    reuseExistingConversation = canReuseWarmKv,
+                    keepConversationAlive = true,
+                    fallbackFullUserPrompt = prompt.userPrompt,
+                    onTextDelta = if (streamParser != null && onPartialResult != null) {
+                        { delta ->
+                            for ((id, translated) in streamParser.appendDelta(delta)) {
+                                streamedMap[id] = translated
+                                onPartialResult(id, translated, ENGINE_TAG)
+                            }
+                        }
+                    } else {
+                        null
+                    }
+                )
+                if (streamParser != null && onPartialResult != null) {
+                    for ((id, translated) in streamParser.finish()) {
+                        streamedMap[id] = translated
+                        onPartialResult(id, translated, ENGINE_TAG)
+                    }
+                }
+                val parsed = if (streamedMap.size >= targets.size) {
+                    streamedMap
+                } else {
+                    val fullParsed = LocalLlmOutputParser.parse(
+                        rawOutput = rawOutput,
+                        targets = targets,
+                        sourceLanguage = sourceLanguage,
+                        includeTechRules = settings.useTechGlossary,
+                        movieGenre = movieGenre
+                    )
+                    LinkedHashMap<Int, String>().apply {
+                        putAll(fullParsed)
+                        putAll(streamedMap)
+                    }
+                }
                 if (parsed.isNotEmpty()) {
+                    lastSessionSignature = sessionSignature
+                    lastRefinedTargetKeys = targets.mapNotNull { target ->
+                        if (target.id in parsed) AiDialogueBatcher.normalizeCacheKey(target.sourceText) else null
+                    }.toSet()
                     _runtimeStatus.value = LocalLlmRuntimeStatus.Ready(
                         modelName = activeModelLabelProvider(),
                         backendName = loaded.backendName
@@ -150,20 +232,26 @@ class LocalLlmRefiner(
                     )
                 } else {
                     Log.w(TAG, "Local LLM returned unparseable output: ${rawOutput.take(120)}")
+                    clearWarmSessionLocked()
+                    engineAdapter.resetConversationCache()
                     AiRefineResult.TransientFailure
                 }
             } catch (e: TimeoutCancellationException) {
                 Log.w(TAG, "Local LLM timed out after ${inferenceTimeoutMs}ms: ${e.message}")
+                clearWarmSessionLocked()
                 AiRefineResult.TransientFailure
             } catch (e: CancellationException) {
+                clearWarmSessionLocked()
                 throw e
             } catch (e: LinkageError) {
                 Log.e(TAG, "Local LLM native library unavailable: ${e.message}")
+                clearWarmSessionLocked()
                 nativeUnsupported.set(true)
                 _runtimeStatus.value = LocalLlmRuntimeStatus.UnsupportedDevice
                 AiRefineResult.Skipped
             } catch (e: Exception) {
                 Log.w(TAG, "Local LLM inference failed: ${e.message}")
+                clearWarmSessionLocked()
                 _runtimeStatus.value = LocalLlmRuntimeStatus.Error(e.message ?: "Lỗi suy luận AI Local")
                 AiRefineResult.TransientFailure
             }
@@ -214,18 +302,22 @@ class LocalLlmRefiner(
                 maxOf(inferenceTimeoutMs, 12_000L)
             }
             try {
-                val rawOutput = engineAdapter.generate(
+                val rawOutput = engineAdapter.generateStreaming(
                     systemInstruction = prompt.systemInstruction,
                     userPrompt = prompt.userPrompt,
                     maxOutputTokens = prompt.maxOutputTokens,
-                    timeoutMs = sampleTimeoutMs
+                    timeoutMs = sampleTimeoutMs,
+                    reuseExistingConversation = false,
+                    keepConversationAlive = false,
+                    onTextDelta = null
                 )
                 val latency = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
                 val parsed = LocalLlmOutputParser.parse(
                     rawOutput = rawOutput,
                     targets = targets,
                     sourceLanguage = sourceLanguage,
-                    includeTechRules = settings.useTechGlossary
+                    includeTechRules = settings.useTechGlossary,
+                    movieGenre = settings.movieGenre
                 )
                 val translated = parsed[0]
                     ?: return@withLock Result.failure(
@@ -256,12 +348,19 @@ class LocalLlmRefiner(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
+        lastSessionSignature = null
+        lastRefinedTargetKeys = emptySet()
         try {
             engineAdapter.close()
         } catch (e: Exception) {
             Log.w(TAG, "Close LocalLlmRefiner error: ${e.message}")
         }
         refreshIdleStatus()
+    }
+
+    private fun clearWarmSessionLocked() {
+        lastSessionSignature = null
+        lastRefinedTargetKeys = emptySet()
     }
 
     private suspend fun loadIfNeededLocked(modelPath: String): LoadedBackendInfo? {

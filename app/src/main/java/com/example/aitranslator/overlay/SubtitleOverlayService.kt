@@ -25,6 +25,7 @@ import com.example.aitranslator.audio.VoskSttManager
 import com.example.aitranslator.livecaption.LiveCaptionAccessibilityService
 import com.example.aitranslator.livecaption.LiveCaptionBridge
 import com.example.aitranslator.livecaption.LiveCaptionCoordinator
+import com.example.aitranslator.livecaption.LiveCaptionSystemController
 import com.example.aitranslator.ocr.OcrManager
 import com.example.aitranslator.ocr.ScreenCaptureManager
 import com.example.aitranslator.settings.AiProviderMode
@@ -85,6 +86,7 @@ class SubtitleOverlayService : Service() {
     private var activeOcrRect: Rect? = null
 
     private var pendingStopJob: Job? = null
+    private var managedLiveCaptionSystemSession: Boolean = false
     private val serviceJob = SupervisorJob()
     private val serviceScope = CoroutineScope(Dispatchers.IO + serviceJob)
 
@@ -331,6 +333,11 @@ class SubtitleOverlayService : Service() {
             overlayController.setTouchLocked(false)
             updateNotification()
 
+            val autoStart = LiveCaptionSystemController.onStartLiveCaptionSession(this)
+            if (autoStart.hasWriteSecurePermission) {
+                managedLiveCaptionSystemSession = true
+            }
+
             val latest = LiveCaptionBridge.lastCaptionData
             if (latest != null && latest.isVisible && latest.text.isNotBlank() && latest.bounds.width() > 0) {
                 overlayController.updateLiveCaptionPosition(latest.bounds)
@@ -343,11 +350,24 @@ class SubtitleOverlayService : Service() {
                 overlayController.resetOverlayToBottomDefault()
                 translationPipeline.updateDirectSubtitle("🟢 Live Caption: Đang chờ âm thanh / phụ đề...")
                 LiveCaptionAccessibilityService.requestSnapshot()
+                if (autoStart.hasWriteSecurePermission) {
+                    // Đợi hệ thống bind LiveCaptionAccessibilityService (~300-600ms) rồi quét lại cửa sổ
+                    serviceScope.launch {
+                        delay(600L)
+                        if (_activeMode.value == TranslationMode.LIVE_CAPTION) {
+                            LiveCaptionAccessibilityService.requestSnapshot()
+                        }
+                    }
+                }
             }
             return START_STICKY
         }
 
         // AUDIO hoặc OCR
+        if (managedLiveCaptionSystemSession) {
+            managedLiveCaptionSystemSession = false
+            LiveCaptionSystemController.onStopLiveCaptionSession(this)
+        }
         liveCaptionCoordinator.cancelActiveJobs()
         LiveCaptionBridge.clear()
         LiveCaptionAccessibilityService.resetState()
@@ -550,6 +570,10 @@ class SubtitleOverlayService : Service() {
         super.onDestroy()
         _isRunning.value = false
         LiveCaptionBridge.isActive = false
+        if (managedLiveCaptionSystemSession) {
+            managedLiveCaptionSystemSession = false
+            LiveCaptionSystemController.onStopLiveCaptionSession(this)
+        }
         pendingStopJob?.cancel()
         liveCaptionCoordinator.cancelActiveJobs()
         LiveCaptionBridge.clear()

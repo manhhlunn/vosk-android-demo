@@ -23,16 +23,36 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import com.example.aitranslator.overlay.OutlinedSubtitleText
+import com.example.aitranslator.overlay.RollingSubtitleTextBox
+import com.example.aitranslator.settings.AiProviderMode
 import com.example.aitranslator.settings.LiveCaptionDisplayStyle
 import com.example.aitranslator.settings.SettingsRepository
+import com.example.aitranslator.settings.SubtitleDisplayMode
 import com.example.aitranslator.settings.SubtitleSettings
+import com.example.aitranslator.translation.FormattedSubtitleSpan
+import com.example.aitranslator.translation.SubtitleDisplaySegment
+import com.example.aitranslator.translation.TranslationPipeline
+
+internal fun isAiAvailableForDisplayMode(
+    settings: SubtitleSettings,
+    hasReadyLocalModel: Boolean
+): Boolean {
+    if (!settings.aiRefineEnabled) return false
+    val hasGemini = settings.effectiveGeminiApiKeys.isNotEmpty()
+    return when (settings.aiProviderMode) {
+        AiProviderMode.GEMINI_ONLY -> hasGemini
+        AiProviderMode.GOOGLE_HTTP -> false
+        AiProviderMode.LOCAL_ONLY -> hasReadyLocalModel
+        AiProviderMode.AUTO -> hasGemini || hasReadyLocalModel
+    }
+}
 
 @Composable
-internal fun SubtitleStyleTab(settings: SubtitleSettings) {
+internal fun SubtitleStyleTab(
+    settings: SubtitleSettings,
+    hasReadyLocalModel: Boolean = false
+) {
     Column(modifier = Modifier.fillMaxSize()) {
         // Ghim cố định khung Xem trước ở trên cùng để thấy ngay thay đổi khi chỉnh bên dưới
         Column(
@@ -59,7 +79,54 @@ internal fun SubtitleStyleTab(settings: SubtitleSettings) {
                 .padding(16.dp)
         ) {
             Text(
-                text = "Số dòng tối đa (tự giữ 2 dòng khi xoay ngang xem phim)",
+                text = "Kiểu hiển thị bản dịch",
+                style = MaterialTheme.typography.labelMedium,
+                color = Color.Gray,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                SubtitleDisplayMode.entries.forEach { mode ->
+                    ModeChoiceButton(
+                        label = mode.displayName,
+                        selected = settings.subtitleDisplayMode == mode,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        SettingsRepository.update { it.copy(subtitleDisplayModeCode = mode.code) }
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = if (settings.subtitleDisplayMode == SubtitleDisplayMode.HYBRID) {
+                    "Hiện dịch nhanh mờ (68%) ở dòng dưới để đọc tức thì, sáng 100% khi AI chốt xong."
+                } else {
+                    "Ẩn bản nháp & dịch nhanh, chỉ hiện sau khi AI dịch xong (không bao giờ nhảy hay sửa chữ)."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = Color.Gray,
+                modifier = Modifier.fillMaxWidth()
+            )
+            if (
+                settings.subtitleDisplayMode == SubtitleDisplayMode.AI_ONLY &&
+                !isAiAvailableForDisplayMode(settings, hasReadyLocalModel)
+            ) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "⚠ AI chưa sẵn sàng (đang tắt, đang chọn Google HTTP hoặc chưa có API key/model local) — phụ đề sẽ tự lùi về Hybrid cho đến khi bật AI.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color(0xFFFFB74D),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Text(
+                text = "Số dòng hộp phụ đề (tự giữ 2 dòng khi xoay ngang xem phim)",
                 style = MaterialTheme.typography.labelMedium,
                 color = Color.Gray,
                 modifier = Modifier.fillMaxWidth()
@@ -107,33 +174,11 @@ internal fun SubtitleStyleTab(settings: SubtitleSettings) {
             Spacer(modifier = Modifier.height(12.dp))
 
             SettingSwitchRow(
-                title = "Căn giữa phụ đề phim",
-                subtitle = "Chuẩn Netflix / rạp chiếu phim, đỡ mỏi mắt màn hình ngang",
-                checked = settings.centerSubtitleText,
-                onCheckedChange = { checked ->
-                    SettingsRepository.update { it.copy(centerSubtitleText = checked) }
-                }
-            )
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            SettingSwitchRow(
                 title = "Viền chữ & bóng đổ (Outline)",
                 subtitle = "Đọc sắc nét ngay cả khi nền trong suốt trên cảnh sáng",
                 checked = settings.textOutlineEnabled,
                 onCheckedChange = { checked ->
                     SettingsRepository.update { it.copy(textOutlineEnabled = checked) }
-                }
-            )
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            SettingSwitchRow(
-                title = "Hiện câu gốc (Audio / OCR)",
-                subtitle = "Hiển thị thêm dòng ngôn ngữ gốc phía trên bản dịch",
-                checked = settings.showOriginalText,
-                onCheckedChange = { checked ->
-                    SettingsRepository.update { it.copy(showOriginalText = checked) }
                 }
             )
 
@@ -170,13 +215,7 @@ internal fun SubtitleStyleTab(settings: SubtitleSettings) {
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            ColorPicker("Màu chữ gốc (Original)", settings.originalColor) { c ->
-                SettingsRepository.update { it.copy(originalColor = c) }
-            }
-            ColorPicker("Màu bản nháp (Draft)", settings.draftColor) { c ->
-                SettingsRepository.update { it.copy(draftColor = c) }
-            }
-            ColorPicker("Màu phụ đề chính (Final)", settings.finalColor) { c ->
+            ColorPicker("Màu phụ đề chính", settings.finalColor) { c ->
                 SettingsRepository.update { it.copy(finalColor = c) }
             }
 
@@ -185,47 +224,43 @@ internal fun SubtitleStyleTab(settings: SubtitleSettings) {
     }
 }
 
-internal data class SubtitlePreviewLine(
-    val text: String,
+internal data class SubtitlePreviewSpec(
+    val spans: List<FormattedSubtitleSpan>,
+    val visibleLines: Int,
     val colorLong: Long,
-    val fontScale: Float,
-    val isBold: Boolean
-)
+    val fontSizeSp: Float,
+    val outlineEnabled: Boolean
+) {
+    val text: String
+        get() = spans.joinToString("") { it.text }
+}
 
-internal fun buildSubtitlePreviewLines(settings: SubtitleSettings): List<SubtitlePreviewLine> =
-    buildList {
-        if (settings.showOriginalText) {
-            add(
-                SubtitlePreviewLine(
-                    text = "- Hang on! Are you kidding me?",
-                    colorLong = settings.originalColor,
-                    fontScale = 0.7f,
-                    isBold = false
-                )
-            )
-        }
-        add(
-            SubtitlePreviewLine(
-                text = "- Không hề, đi mau kẻo trễ!",
-                colorLong = settings.finalColor,
-                fontScale = 1f,
-                isBold = true
-            )
+internal fun buildSubtitlePreviewSpec(settings: SubtitleSettings): SubtitlePreviewSpec {
+    val aiOnly = settings.subtitleDisplayMode == SubtitleDisplayMode.AI_ONLY
+    val sampleSegments = if (aiOnly) {
+        listOf(
+            SubtitleDisplaySegment("Ừ. Này, cậu có chắc là ổn không?", isSettled = true),
+            SubtitleDisplaySegment("- Không hề, đi mau kẻo trễ chuyến tàu cuối cùng mất!", isSettled = true)
         )
-        add(
-            SubtitlePreviewLine(
-                text = "Đang nghe bản nháp tiếp theo...",
-                colorLong = settings.draftColor,
-                fontScale = 0.9f,
-                isBold = false
-            )
+    } else {
+        listOf(
+            SubtitleDisplaySegment("Ừ. Này, cậu có chắc là ổn không?", isSettled = true),
+            SubtitleDisplaySegment("- Không hề, đi mau kẻo trễ!", isSettled = true),
+            SubtitleDisplaySegment("Đang chờ AI tinh chỉnh câu tiếp theo...", isSettled = false)
         )
     }
+    return SubtitlePreviewSpec(
+        spans = TranslationPipeline.buildRollingDisplaySpans(sampleSegments, aiOnlyMode = aiOnly),
+        visibleLines = settings.maxSubtitleLines.coerceIn(2, 4),
+        colorLong = settings.finalColor,
+        fontSizeSp = settings.textSize,
+        outlineEnabled = settings.textOutlineEnabled
+    )
+}
 
 @Composable
 private fun SubtitleLivePreview(settings: SubtitleSettings) {
-    val textAlign = if (settings.centerSubtitleText) TextAlign.Center else TextAlign.Start
-    val previewLines = buildSubtitlePreviewLines(settings)
+    val spec = buildSubtitlePreviewSpec(settings)
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -238,7 +273,7 @@ private fun SubtitleLivePreview(settings: SubtitleSettings) {
             .padding(10.dp),
         contentAlignment = Alignment.Center
     ) {
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(
@@ -246,25 +281,16 @@ private fun SubtitleLivePreview(settings: SubtitleSettings) {
                     shape = RoundedCornerShape(10.dp)
                 )
                 .padding(horizontal = 12.dp, vertical = 8.dp),
-            horizontalAlignment = if (settings.centerSubtitleText) {
-                Alignment.CenterHorizontally
-            } else {
-                Alignment.Start
-            }
+            contentAlignment = Alignment.TopStart
         ) {
-            previewLines.forEachIndexed { index, line ->
-                if (index > 0) {
-                    Spacer(modifier = Modifier.height(3.dp))
-                }
-                OutlinedSubtitleText(
-                    text = line.text,
-                    color = Color(line.colorLong),
-                    fontSizeSp = settings.textSize * line.fontScale,
-                    fontWeight = if (line.isBold) FontWeight.SemiBold else FontWeight.Normal,
-                    textAlign = textAlign,
-                    outlineEnabled = settings.textOutlineEnabled
-                )
-            }
+            RollingSubtitleTextBox(
+                spans = spec.spans,
+                visibleLines = spec.visibleLines,
+                color = Color(spec.colorLong),
+                fontSizeSp = spec.fontSizeSp,
+                outlineEnabled = spec.outlineEnabled,
+                animateScroll = false
+            )
         }
     }
 }

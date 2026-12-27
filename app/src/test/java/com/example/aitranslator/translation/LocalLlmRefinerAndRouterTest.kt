@@ -1,7 +1,6 @@
 package com.example.aitranslator.translation
 
 import com.example.aitranslator.settings.AiProviderMode
-import com.example.aitranslator.settings.AiSpeedProfile
 import com.example.aitranslator.settings.LocalLlmBackendPreference
 import com.example.aitranslator.settings.MovieGenre
 import com.example.aitranslator.settings.SettingsRepository
@@ -215,7 +214,7 @@ class LocalLlmRefinerAndRouterTest {
             SubtitleSettings(
                 aiRefineEnabled = true,
                 aiProviderModeCode = AiProviderMode.GEMINI_ONLY.code,
-                aiSpeedCode = AiSpeedProfile.FAST.code,
+                geminiTriggerWords = 15,
                 geminiApiKey = key,
                 geminiApiKeys = listOf(key),
                 aiDailyLimit = 5
@@ -237,7 +236,11 @@ class LocalLlmRefinerAndRouterTest {
         val cfg = router.effectiveBatchConfig()
         assertEquals(4, cfg.batchSize)
         assertEquals(8, cfg.contextWindow)
-        assertEquals(AiSpeedProfile.FAST.minBatchWaitMs, cfg.minBatchWaitMs)
+        assertEquals(AiDialogueBatcher.DEFAULT_IDLE_FLUSH_MS, cfg.minBatchWaitMs)
+        assertEquals(0L, cfg.fastBatchWaitMs)
+        assertEquals(null, cfg.triggerSentences)
+        assertEquals(15, cfg.triggerWords)
+        assertTrue(cfg.countActiveDraftTowardsWords)
 
         val result = router.refineDialogueBatch(
             context = emptyList(),
@@ -306,7 +309,6 @@ class LocalLlmRefinerAndRouterTest {
             SubtitleSettings(
                 aiRefineEnabled = true,
                 aiProviderModeCode = AiProviderMode.AUTO.code,
-                aiSpeedCode = AiSpeedProfile.FAST.code,
                 geminiApiKey = key,
                 geminiApiKeys = listOf(key),
                 aiDailyLimit = 5
@@ -474,7 +476,6 @@ class LocalLlmRefinerAndRouterTest {
             SubtitleSettings(
                 aiRefineEnabled = true,
                 aiProviderModeCode = AiProviderMode.AUTO.code,
-                aiSpeedCode = AiSpeedProfile.BALANCED.code,
                 geminiApiKey = key,
                 geminiApiKeys = listOf(key),
                 aiDailyLimit = 5
@@ -533,5 +534,274 @@ class LocalLlmRefinerAndRouterTest {
         assertEquals(1, adapter.cancelCalls)
         assertEquals(1, adapter.unloadCalls)
         refiner.close()
+    }
+
+    @Test
+    fun `LocalLlmRefiner reuses warm KV-cache with compact prompt on continuous turns and streams lines early`() = runTest {
+        val recordedCalls = mutableListOf<Triple<String, Boolean, Boolean>>()
+        val streamedPartials = mutableListOf<Pair<Int, String>>()
+        val warmAdapter = object : LocalLlmEngineAdapter {
+            private var warmSystem: String? = null
+            override fun isDeviceSupported(): Boolean = true
+            override fun canReuseConversation(
+                systemInstruction: String,
+                estimatedNextTurnTokens: Int
+            ): Boolean = warmSystem == systemInstruction
+            override fun resetConversationCache() {
+                warmSystem = null
+            }
+
+            override suspend fun ensureLoaded(
+                modelPath: String,
+                preferredBackend: LocalLlmBackendPreference
+            ): LoadedBackendInfo = LoadedBackendInfo("GPU")
+
+            override suspend fun generate(
+                systemInstruction: String,
+                userPrompt: String,
+                maxOutputTokens: Int,
+                timeoutMs: Long
+            ): String = "[0] Không dùng"
+
+            override suspend fun generateStreaming(
+                systemInstruction: String,
+                userPrompt: String,
+                maxOutputTokens: Int,
+                timeoutMs: Long,
+                reuseExistingConversation: Boolean,
+                keepConversationAlive: Boolean,
+                fallbackFullUserPrompt: String?,
+                onTextDelta: (suspend (String) -> Unit)?
+            ): String {
+                recordedCalls.add(Triple(userPrompt, reuseExistingConversation, keepConversationAlive))
+                if (keepConversationAlive) warmSystem = systemInstruction else warmSystem = null
+                val out = if (recordedCalls.size == 1) {
+                    onTextDelta?.invoke("[0] Chìa khóa ở đâu?\n")
+                    onTextDelta?.invoke("[1] Em để trên bàn.")
+                    "[0] Chìa khóa ở đâu?\n[1] Em để trên bàn."
+                } else {
+                    onTextDelta?.invoke("[0] Không có ở đó đâu.\n")
+                    "[0] Không có ở đó đâu.\n"
+                }
+                return out
+            }
+
+            override suspend fun unload() {
+                warmSystem = null
+            }
+
+            override fun close() {
+                warmSystem = null
+            }
+        }
+
+        val refiner = LocalLlmRefiner(
+            engineAdapter = warmAdapter,
+            activeModelPathProvider = { "/mock/gemma-4-E2B-it.litertlm" }
+        )
+
+        // Lượt 1: hội thoại mới -> gửi đủ MOVIE NOTE + CONTEXT + TARGET, stream từng dòng sớm
+        val r1 = refiner.refineDialogueBatch(
+            context = listOf(AiContextPair("Hey Jesse.", "Này Jesse.")),
+            targets = listOf(
+                AiTargetItem(0, "Where is the key?", ""),
+                AiTargetItem(1, "I left it on the table.", "")
+            ),
+            sourceLanguage = SourceLanguage.ENGLISH,
+            onPartialResult = { id, text, _ -> streamedPartials.add(id to text) }
+        )
+        assertTrue(r1 is AiRefineResult.Success)
+        assertEquals(listOf(0 to "Chìa khóa ở đâu?", 1 to "Em để trên bàn."), streamedPartials)
+        assertEquals(false, recordedCalls[0].second) // reuseExistingConversation = false
+        assertEquals(true, recordedCalls[0].third)   // keepConversationAlive = true
+        assertTrue(recordedCalls[0].first.contains("CONTEXT:"))
+        assertTrue(recordedCalls[0].first.contains("MOVIE NOTE:"))
+
+        // Lượt 2: ngữ cảnh liên tiếp từ lượt 1 -> tái sử dụng KV-cache và chỉ gửi khối TARGET gọn!
+        val r2 = refiner.refineDialogueBatch(
+            context = listOf(
+                AiContextPair("Where is the key?", "Chìa khóa ở đâu?"),
+                AiContextPair("I left it on the table.", "Em để trên bàn.")
+            ),
+            targets = listOf(AiTargetItem(0, "It is not there.", "")),
+            sourceLanguage = SourceLanguage.ENGLISH
+        )
+        assertTrue(r2 is AiRefineResult.Success)
+        assertEquals(true, recordedCalls[1].second) // reuseExistingConversation = true
+        assertFalse(recordedCalls[1].first.contains("CONTEXT:"))
+        assertFalse(recordedCalls[1].first.contains("MOVIE NOTE:"))
+        assertTrue(recordedCalls[1].first.contains("TARGET:"))
+
+        // Lượt 3: sau khi đổi thể loại -> tự làm mới hội thoại, gửi lại đầy đủ CONTEXT
+        SettingsRepository.update { it.copy(movieGenreCode = MovieGenre.ACTION_CRIME.code) }
+        val r3 = refiner.refineDialogueBatch(
+            context = listOf(AiContextPair("It is not there.", "Không có ở đó đâu.")),
+            targets = listOf(AiTargetItem(0, "Check the car!", "")),
+            sourceLanguage = SourceLanguage.ENGLISH
+        )
+        assertTrue(r3 is AiRefineResult.Success)
+        assertEquals(false, recordedCalls[2].second)
+        assertTrue(recordedCalls[2].first.contains("CONTEXT:"))
+        refiner.close()
+    }
+
+    @Test
+    fun `LocalLlmRefiner passes real next-turn token estimate and fallback full prompt to prevent context-blind cold start`() = runTest {
+        val observedEstimates = mutableListOf<Int>()
+        val observedFallbacks = mutableListOf<String?>()
+        val observedEffectivePrompts = mutableListOf<String>()
+        var simulatedCachedTokens = 0
+        val simulatedMaxTokens = 1024 // budgetLimit = 798
+
+        val boundaryAdapter = object : LocalLlmEngineAdapter {
+            private var warmSystem: String? = null
+            override fun isDeviceSupported(): Boolean = true
+            override fun canReuseConversation(
+                systemInstruction: String,
+                estimatedNextTurnTokens: Int
+            ): Boolean {
+                observedEstimates.add(estimatedNextTurnTokens)
+                if (warmSystem != systemInstruction) return false
+                return LiteRtLmEngineAdapter.hasKvCacheBudget(
+                    cachedEstimatedTokens = simulatedCachedTokens,
+                    nextTurnTokens = estimatedNextTurnTokens,
+                    maxNumTokens = simulatedMaxTokens
+                )
+            }
+
+            override fun resetConversationCache() {
+                warmSystem = null
+                simulatedCachedTokens = 0
+            }
+
+            override suspend fun ensureLoaded(
+                modelPath: String,
+                preferredBackend: LocalLlmBackendPreference
+            ): LoadedBackendInfo = LoadedBackendInfo("GPU")
+
+            override suspend fun generate(
+                systemInstruction: String,
+                userPrompt: String,
+                maxOutputTokens: Int,
+                timeoutMs: Long
+            ): String = "[0] Không dùng"
+
+            override suspend fun generateStreaming(
+                systemInstruction: String,
+                userPrompt: String,
+                maxOutputTokens: Int,
+                timeoutMs: Long,
+                reuseExistingConversation: Boolean,
+                keepConversationAlive: Boolean,
+                fallbackFullUserPrompt: String?,
+                onTextDelta: (suspend (String) -> Unit)?
+            ): String {
+                observedFallbacks.add(fallbackFullUserPrompt)
+                val turnTokens = LiteRtLmEngineAdapter.estimateTurnTokens(userPrompt, maxOutputTokens)
+                val canActuallyReuse = reuseExistingConversation &&
+                    warmSystem == systemInstruction &&
+                    LiteRtLmEngineAdapter.hasKvCacheBudget(simulatedCachedTokens, turnTokens, simulatedMaxTokens)
+                val effectivePrompt = if (canActuallyReuse) userPrompt else (fallbackFullUserPrompt ?: userPrompt)
+                observedEffectivePrompts.add(effectivePrompt)
+                warmSystem = if (keepConversationAlive) systemInstruction else null
+                return "[0] Rõ rồi!\n[1] Đi ngay thôi!"
+            }
+
+            override suspend fun unload() = resetConversationCache()
+            override fun close() = resetConversationCache()
+        }
+
+        val refiner = LocalLlmRefiner(
+            engineAdapter = boundaryAdapter,
+            activeModelPathProvider = { "/mock/gemma-4-E2B-it.litertlm" }
+        )
+
+        // Lượt 1: làm ấm hội thoại
+        val r1 = refiner.refineDialogueBatch(
+            context = listOf(AiContextPair("Hey Jesse.", "Này Jesse.")),
+            targets = listOf(
+                AiTargetItem(0, "Where is the bag?", ""),
+                AiTargetItem(1, "Bring it here now.", "")
+            ),
+            sourceLanguage = SourceLanguage.ENGLISH
+        )
+        assertTrue(r1 is AiRefineResult.Success)
+
+        // Đặt cache ở vùng biên cũ (620 + 160 = 780 < 798, nhưng 620 + ~205 > 798 cho lô 2 câu)
+        simulatedCachedTokens = 620
+        val r2 = refiner.refineDialogueBatch(
+            context = listOf(
+                AiContextPair("Where is the bag?", "Rõ rồi!"),
+                AiContextPair("Bring it here now.", "Đi ngay thôi!")
+            ),
+            targets = listOf(
+                AiTargetItem(0, "Watch the front door carefully.", ""),
+                AiTargetItem(1, "We leave in two minutes.", "")
+            ),
+            sourceLanguage = SourceLanguage.ENGLISH
+        )
+        assertTrue(r2 is AiRefineResult.Success)
+        // Phải truyền ước lượng thật > 160 (gồm maxOutputTokens=144 + prompt + 32) nên không tái sử dụng mù quáng
+        assertTrue(observedEstimates.last() > LiteRtLmEngineAdapter.DEFAULT_NEXT_TURN_TOKEN_ESTIMATE)
+        assertTrue(observedFallbacks.last()?.contains("MOVIE NOTE:") == true)
+        assertTrue(observedFallbacks.last()?.contains("CONTEXT:") == true)
+        assertTrue(observedEffectivePrompts.last().contains("MOVIE NOTE:"))
+        assertTrue(observedEffectivePrompts.last().contains("CONTEXT:"))
+        refiner.close()
+    }
+
+    @Test
+    fun `AiRefinerRouter maps custom Gemini and Local batch settings to effectiveBatchConfig with clamping`() = runTest {
+        val key = "AIzaCustomCfg0001"
+        val gemini = GeminiRefiner(executeHttpOverride = { _, _, _ -> GeminiHttpResponse(200, "{}", null) })
+        val local = LocalLlmRefiner(
+            engineAdapter = FakeLocalLlmEngineAdapter(),
+            activeModelPathProvider = { "/mock/gemma-4-E2B-it.litertlm" }
+        )
+        val router = AiRefinerRouter(geminiRefiner = gemini, localRefiner = local)
+
+        // 1. Custom Gemini settings
+        SettingsRepository.resetForTest(
+            SubtitleSettings(
+                aiRefineEnabled = true,
+                aiProviderModeCode = AiProviderMode.GEMINI_ONLY.code,
+                geminiApiKey = key,
+                geminiApiKeys = listOf(key),
+                geminiTriggerWords = 22,
+                geminiBatchSize = 6,
+                geminiIdleFlushMs = 2_300L,
+                geminiCountDraftTowardsWords = false
+            ),
+            quotaDate = "2026-12-26"
+        )
+        val geminiCfg = router.effectiveBatchConfig()
+        assertEquals(22, geminiCfg.triggerWords)
+        assertEquals(6, geminiCfg.batchSize)
+        assertEquals(2_300L, geminiCfg.minBatchWaitMs)
+        assertEquals(0L, geminiCfg.fastBatchWaitMs)
+        assertEquals(null, geminiCfg.triggerSentences)
+        assertFalse(geminiCfg.countActiveDraftTowardsWords)
+
+        // 2. Custom AI Local settings
+        SettingsRepository.resetForTest(
+            SubtitleSettings(
+                aiRefineEnabled = true,
+                aiProviderModeCode = AiProviderMode.LOCAL_ONLY.code,
+                localTriggerWords = 18,
+                localBatchSize = 3,
+                localIdleFlushMs = 450L,
+                localCountDraftTowardsWords = true
+            ),
+            quotaDate = "2026-12-26"
+        )
+        val localCfg = router.effectiveBatchConfig()
+        assertEquals(18, localCfg.triggerWords)
+        assertEquals(3, localCfg.batchSize)
+        assertEquals(3, localCfg.triggerSentences)
+        assertEquals(450L, localCfg.minBatchWaitMs)
+        assertEquals(50L, localCfg.fastBatchWaitMs)
+        assertTrue(localCfg.countActiveDraftTowardsWords)
+
+        router.close()
     }
 }

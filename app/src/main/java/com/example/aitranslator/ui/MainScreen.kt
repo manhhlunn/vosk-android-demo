@@ -431,7 +431,10 @@ internal fun MainScreen(
                     }
                 )
 
-                AppTab.SUBTITLE -> SubtitleStyleTab(settings = settings)
+                AppTab.SUBTITLE -> SubtitleStyleTab(
+                    settings = settings,
+                    hasReadyLocalModel = localModelManager.resolveActiveModelFile(settings) != null
+                )
 
                 AppTab.PERMISSIONS -> PermissionsTab(
                     currentMode = settings.translationMode,

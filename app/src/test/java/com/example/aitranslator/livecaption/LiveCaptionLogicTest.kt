@@ -61,7 +61,7 @@ class LiveCaptionLogicTest {
     @Test
     fun `isCompleteSentence and isCacheWorthy handle English and CJK correctly`() {
         assertTrue(LiveCaptionCoordinator.isCompleteSentence("Done.", index = 0, totalLines = 1))
-        assertTrue(LiveCaptionCoordinator.isCompleteSentence("わかりました。", index = 0, totalLines = 1, SourceLanguage.JAPANESE))
+        assertTrue(LiveCaptionCoordinator.isCompleteSentence("わかりました。", index = 0, totalLines = 1))
         assertFalse(LiveCaptionCoordinator.isCompleteSentence("I think", index = 1, totalLines = 2))
         assertTrue(LiveCaptionCoordinator.isCompleteSentence("I think", index = 0, totalLines = 2))
         assertTrue(LiveCaptionCoordinator.isCacheWorthy("Wait,", index = 0, totalLines = 1))
@@ -171,6 +171,101 @@ class LiveCaptionLogicTest {
                 AccessibilityEvent.TYPE_WINDOWS_CHANGED,
                 "com.google.android.youtube"
             )
+        )
+    }
+
+    @Test
+    fun `mergeIntoRollingHistory preserves earlier sentences across short utterances and handles repeats`() {
+        val initial = LiveCaptionCoordinator.mergeIntoRollingHistory(
+            existing = emptyList(),
+            incomingSources = listOf("I think we should leave right now.", "Ok.")
+        )
+        assertEquals(listOf("I think we should leave right now.", "Ok."), initial.map { it.source })
+
+        // Google Live Caption cuộn mất câu dài đầu tiên và thêm nhiều câu rất ngắn -> lịch sử vẫn giữ câu dài
+        val afterShort = LiveCaptionCoordinator.mergeIntoRollingHistory(
+            existing = initial,
+            incomingSources = listOf("Ok.", "Hey.", "Yeah.")
+        )
+        assertEquals(
+            listOf("I think we should leave right now.", "Ok.", "Hey.", "Yeah."),
+            afterShort.map { it.source }
+        )
+
+        // Lặp lại đúng câu ngắn "Yeah." liên tiếp -> vẫn nối thêm lần 2
+        val afterRepeat = LiveCaptionCoordinator.mergeIntoRollingHistory(
+            existing = afterShort,
+            incomingSources = listOf("Hey.", "Yeah.", "Yeah.")
+        )
+        assertEquals(
+            listOf("I think we should leave right now.", "Ok.", "Hey.", "Yeah.", "Yeah."),
+            afterRepeat.map { it.source }
+        )
+
+        // Không nhầm "No." với "Nobody knows." là mở rộng câu
+        val noSentence = LiveCaptionCoordinator.mergeIntoRollingHistory(
+            existing = listOf(LiveCaptionCoordinator.RollingEntry("No.", "no")),
+            incomingSources = listOf("Nobody knows."),
+            sourceLanguage = SourceLanguage.ENGLISH
+        )
+        assertEquals(listOf("No.", "Nobody knows."), noSentence.map { it.source })
+    }
+
+    @Test
+    fun `mergeIntoRollingHistory handles ASR tail revision and tentative period removal without duplicating`() {
+        val base = LiveCaptionCoordinator.mergeIntoRollingHistory(
+            existing = emptyList(),
+            incomingSources = listOf("Hello.", "How are you?", "I am fine.")
+        )
+
+        // 1. Live Caption tạm xóa dấu chấm ở câu cuối để nói tiếp -> rút câu cuối khỏi lịch sử ở Hybrid, không lặp A, B
+        val reopenedHybrid = LiveCaptionCoordinator.mergeIntoRollingHistory(
+            existing = base,
+            incomingSources = listOf("Hello.", "How are you?"),
+            activeDraftSource = "I am fine thank you",
+            popReopenedLast = true
+        )
+        assertEquals(listOf("Hello.", "How are you?"), reopenedHybrid.map { it.source })
+
+        // 2. Ở AI_ONLY (popReopenedLast = false): giữ câu cuối tránh nháy mất chữ nhưng không lặp A, B
+        val reopenedAiOnly = LiveCaptionCoordinator.mergeIntoRollingHistory(
+            existing = base,
+            incomingSources = listOf("Hello.", "How are you?"),
+            activeDraftSource = "I am fine thank you",
+            popReopenedLast = false
+        )
+        assertEquals(listOf("Hello.", "How are you?", "I am fine."), reopenedAiOnly.map { it.source })
+
+        // 3. ASR sửa câu cuối tại chỗ ([A, B, C] -> [A, B, C']) -> cập nhật tại chỗ, không lặp cả khung
+        val revisedLast = LiveCaptionCoordinator.mergeIntoRollingHistory(
+            existing = base,
+            incomingSources = listOf("Hello.", "How are you?", "I am fine thank you.")
+        )
+        assertEquals(
+            listOf("Hello.", "How are you?", "I am fine thank you."),
+            revisedLast.map { it.source }
+        )
+
+        // 4. Lịch sử 1 câu bị bỏ dấu chấm để nói tiếp -> rút câu đó về nháp
+        val singleReopened = LiveCaptionCoordinator.mergeIntoRollingHistory(
+            existing = listOf(LiveCaptionCoordinator.RollingEntry("I am fine.", "i am fine")),
+            incomingSources = emptyList(),
+            activeDraftSource = "I am fine thank you",
+            popReopenedLast = true
+        )
+        assertEquals(emptyList<String>(), singleReopened.map { it.source })
+
+        // 5. Không nhầm lời lặp ngắn "Ok." sau "Wait here." là sửa câu "Wait here."
+        val unrelatedRepeat = LiveCaptionCoordinator.mergeIntoRollingHistory(
+            existing = listOf(
+                LiveCaptionCoordinator.RollingEntry("Ok.", "ok"),
+                LiveCaptionCoordinator.RollingEntry("Wait here.", "wait here")
+            ),
+            incomingSources = listOf("Ok.", "Let's go.")
+        )
+        assertEquals(
+            listOf("Ok.", "Wait here.", "Ok.", "Let's go."),
+            unrelatedRepeat.map { it.source }
         )
     }
 }

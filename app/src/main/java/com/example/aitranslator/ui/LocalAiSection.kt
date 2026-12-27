@@ -23,12 +23,15 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuAnchorType
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -51,6 +54,7 @@ import com.example.aitranslator.translation.LocalModelDownloadState
 import com.example.aitranslator.translation.LocalModelManager
 import java.io.File
 import java.util.Locale
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -411,6 +415,121 @@ internal fun LocalAiSection(
                 modifier = Modifier.fillMaxWidth()
             )
         }
+
+        Spacer(modifier = Modifier.height(4.dp))
+        HorizontalDivider()
+
+        val isDefaultLocalBatch =
+            settings.localTriggerWords == SettingsRepository.DEFAULT_LOCAL_TRIGGER_WORDS &&
+                settings.localBatchSize == SettingsRepository.DEFAULT_LOCAL_BATCH_SIZE &&
+                settings.localIdleFlushMs == SettingsRepository.DEFAULT_LOCAL_IDLE_FLUSH_MS &&
+                settings.localCountDraftTowardsWords == SettingsRepository.DEFAULT_LOCAL_COUNT_DRAFT
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = "Gom lô & độ trễ AI Local",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold
+            )
+            TextButton(
+                enabled = !isDefaultLocalBatch,
+                onClick = {
+                    SettingsRepository.update {
+                        it.copy(
+                            localTriggerWords = SettingsRepository.DEFAULT_LOCAL_TRIGGER_WORDS,
+                            localBatchSize = SettingsRepository.DEFAULT_LOCAL_BATCH_SIZE,
+                            localIdleFlushMs = SettingsRepository.DEFAULT_LOCAL_IDLE_FLUSH_MS,
+                            localCountDraftTowardsWords = SettingsRepository.DEFAULT_LOCAL_COUNT_DRAFT
+                        )
+                    }
+                },
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+            ) {
+                Text("Mặc định", fontSize = 12.sp)
+            }
+        }
+
+        Text(
+            text = "Ngưỡng từ gọi AI Local: ${settings.localTriggerWords} từ",
+            style = MaterialTheme.typography.labelMedium,
+            color = Color.Gray,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Slider(
+            value = settings.localTriggerWords.toFloat(),
+            onValueChange = { value ->
+                val words = value.roundToInt().coerceIn(6, 24)
+                SettingsRepository.update(persist = false) { it.copy(localTriggerWords = words) }
+            },
+            onValueChangeFinished = {
+                SettingsRepository.update(persist = true) { it }
+            },
+            valueRange = 6f..24f,
+            steps = 17
+        )
+
+        Text(
+            text = "Số câu tối đa mỗi lô Local: ${settings.localBatchSize} câu",
+            style = MaterialTheme.typography.labelMedium,
+            color = Color.Gray,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Slider(
+            value = settings.localBatchSize.toFloat(),
+            onValueChange = { value ->
+                val batch = value.roundToInt().coerceIn(1, 4)
+                SettingsRepository.update(persist = false) { it.copy(localBatchSize = batch) }
+            },
+            onValueChangeFinished = {
+                SettingsRepository.update(persist = true) { it }
+            },
+            valueRange = 1f..4f,
+            steps = 2
+        )
+
+        val localIdleLabel = if (settings.localIdleFlushMs >= 1_000L) {
+            String.format(Locale.US, "%.2f giây", settings.localIdleFlushMs / 1000.0).replace('.', ',')
+        } else {
+            "${settings.localIdleFlushMs}ms"
+        }
+        Text(
+            text = "Chờ gom câu lẻ Local: $localIdleLabel",
+            style = MaterialTheme.typography.labelMedium,
+            color = Color.Gray,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Slider(
+            value = settings.localIdleFlushMs.toFloat(),
+            onValueChange = { value ->
+                val ms = ((value / 50f).roundToInt() * 50L).coerceIn(50L, 1_500L)
+                SettingsRepository.update(persist = false) { it.copy(localIdleFlushMs = ms) }
+            },
+            onValueChangeFinished = {
+                SettingsRepository.update(persist = true) { it }
+            },
+            valueRange = 50f..1_500f,
+            steps = 28
+        )
+
+        SettingSwitchRow(
+            title = "Tính từ đang nói dở (draft) để cắt sớm",
+            subtitle = "Mặc định tắt vì AI Local xả câu lẻ nhanh ($localIdleLabel); bật nếu bạn tăng thời gian chờ gom cao hơn",
+            checked = settings.localCountDraftTowardsWords,
+            onCheckedChange = { checked ->
+                SettingsRepository.update { it.copy(localCountDraftTowardsWords = checked) }
+            }
+        )
+
+        Text(
+            text = "AI Local chạy miễn phí trên máy nhưng giới hạn KV-cache & timeout 6s — khuyên giữ 1–2 câu/lô để phản hồi nhanh nhất.",
+            style = MaterialTheme.typography.bodySmall,
+            color = Color.Gray,
+            modifier = Modifier.fillMaxWidth()
+        )
     }
 }
 

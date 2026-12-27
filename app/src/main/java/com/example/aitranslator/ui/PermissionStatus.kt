@@ -10,6 +10,7 @@ import android.provider.Settings
 import android.view.accessibility.AccessibilityManager
 import androidx.core.content.ContextCompat
 import com.example.aitranslator.livecaption.LiveCaptionAccessibilityService
+import com.example.aitranslator.livecaption.LiveCaptionSystemController
 import com.example.aitranslator.settings.TranslationMode
 
 internal enum class AppPermissionType(
@@ -38,7 +39,8 @@ data class AppPermissionStatus(
     val overlayGranted: Boolean = false,
     val accessibilityGranted: Boolean = false,
     val audioGranted: Boolean = false,
-    val notificationGranted: Boolean = true
+    val notificationGranted: Boolean = true,
+    val writeSecureSettingsGranted: Boolean = false
 ) {
     internal fun isGranted(type: AppPermissionType): Boolean = when (type) {
         AppPermissionType.OVERLAY -> overlayGranted
@@ -65,7 +67,9 @@ data class AppPermissionStatus(
     }
 
     internal fun missingRequiredFor(mode: TranslationMode): List<AppPermissionType> =
-        requiredFor(mode).filterNot { isGranted(it) }
+        requiredFor(mode).filterNot { type ->
+            isGranted(type) || (type == AppPermissionType.ACCESSIBILITY && writeSecureSettingsGranted)
+        }
 }
 
 internal object PermissionStatusChecker {
@@ -89,7 +93,8 @@ internal object PermissionStatusChecker {
             overlayGranted = overlay,
             accessibilityGranted = accessibility,
             audioGranted = audio,
-            notificationGranted = notification
+            notificationGranted = notification,
+            writeSecureSettingsGranted = LiveCaptionSystemController.hasWriteSecureSettings(context)
         )
     }
 

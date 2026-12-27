@@ -28,6 +28,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -46,10 +47,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.aitranslator.settings.AiProviderMode
-import com.example.aitranslator.settings.AiSpeedProfile
 import com.example.aitranslator.settings.MovieGenre
 import com.example.aitranslator.settings.SettingsRepository
 import com.example.aitranslator.settings.SubtitleSettings
+import kotlin.math.roundToInt
+import com.example.aitranslator.translation.AiDialogueBatcher
 import com.example.aitranslator.translation.GeminiKeyProbeStatus
 import com.example.aitranslator.translation.GeminiKeyQuotaReport
 import com.example.aitranslator.translation.GeminiModelFetcher
@@ -232,8 +234,14 @@ internal fun AiMovieTab(
                 SectionTitle("Nguồn dịch nâng cao (AI / HTTP)")
 
                 val aiSubtitle = when (providerMode) {
-                    AiProviderMode.GEMINI_ONLY ->
-                        "Gemini Cloud · Đã dùng ${settings.aiCallsToday} lượt (${apiKeys.size} key) · ${settings.aiSpeedProfile.displayName}"
+                    AiProviderMode.GEMINI_ONLY -> {
+                        val idleSec = String.format(
+                            java.util.Locale.US,
+                            "%.1f",
+                            settings.geminiIdleFlushMs / 1000.0
+                        ).replace('.', ',')
+                        "Gemini Cloud · Đã dùng ${settings.aiCallsToday} lượt (${apiKeys.size} key) · ${settings.geminiTriggerWords} từ / tối đa ${settings.geminiBatchSize} câu / ${idleSec}s"
+                    }
                     AiProviderMode.GOOGLE_HTTP ->
                         "Google Dịch (HTTP) · Miễn phí, nhanh ~300ms, không cần API key"
                     AiProviderMode.LOCAL_ONLY ->
@@ -348,30 +356,118 @@ internal fun AiMovieTab(
                     if (showGeminiControls) {
                     Spacer(modifier = Modifier.height(12.dp))
 
+                    val isDefaultGeminiBatch =
+                        settings.geminiTriggerWords == SettingsRepository.DEFAULT_GEMINI_TRIGGER_WORDS &&
+                            settings.geminiBatchSize == SettingsRepository.DEFAULT_GEMINI_BATCH_SIZE &&
+                            settings.geminiIdleFlushMs == SettingsRepository.DEFAULT_GEMINI_IDLE_FLUSH_MS &&
+                            settings.geminiCountDraftTowardsWords == SettingsRepository.DEFAULT_GEMINI_COUNT_DRAFT
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Gom lô & độ trễ Gemini",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        TextButton(
+                            enabled = !isDefaultGeminiBatch,
+                            onClick = {
+                                SettingsRepository.update {
+                                    it.copy(
+                                        geminiTriggerWords = SettingsRepository.DEFAULT_GEMINI_TRIGGER_WORDS,
+                                        geminiBatchSize = SettingsRepository.DEFAULT_GEMINI_BATCH_SIZE,
+                                        geminiIdleFlushMs = SettingsRepository.DEFAULT_GEMINI_IDLE_FLUSH_MS,
+                                        geminiCountDraftTowardsWords = SettingsRepository.DEFAULT_GEMINI_COUNT_DRAFT
+                                    )
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Text("Mặc định", fontSize = 12.sp)
+                        }
+                    }
+
                     Text(
-                        text = "Tốc độ tinh chỉnh AI",
+                        text = "Ngưỡng từ gọi Gemini: ${settings.geminiTriggerWords} từ",
                         style = MaterialTheme.typography.labelMedium,
                         color = Color.Gray,
                         modifier = Modifier.fillMaxWidth()
                     )
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        AiSpeedProfile.entries.forEach { profile ->
-                            ModeChoiceButton(
-                                label = profile.buttonLabel,
-                                selected = settings.aiSpeedProfile == profile,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .heightIn(min = 48.dp)
-                            ) {
-                                SettingsRepository.update { it.copy(aiSpeedCode = profile.code) }
-                            }
+                    Slider(
+                        value = settings.geminiTriggerWords.toFloat(),
+                        onValueChange = { value ->
+                            val words = value.roundToInt().coerceIn(6, 30)
+                            SettingsRepository.update(persist = false) { it.copy(geminiTriggerWords = words) }
+                        },
+                        onValueChangeFinished = {
+                            SettingsRepository.update(persist = true) { it }
+                        },
+                        valueRange = 6f..30f,
+                        steps = 23
+                    )
+
+                    Text(
+                        text = "Trần số câu tối đa mỗi lô: ${settings.geminiBatchSize} câu",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color.Gray,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Slider(
+                        value = settings.geminiBatchSize.toFloat(),
+                        onValueChange = { value ->
+                            val batch = value.roundToInt().coerceIn(2, 6)
+                            SettingsRepository.update(persist = false) { it.copy(geminiBatchSize = batch) }
+                        },
+                        onValueChangeFinished = {
+                            SettingsRepository.update(persist = true) { it }
+                        },
+                        valueRange = 2f..6f,
+                        steps = 3
+                    )
+
+                    val idleFlushSecLabel = String.format(
+                        java.util.Locale.US,
+                        "%.1f",
+                        settings.geminiIdleFlushMs / 1000.0
+                    ).replace('.', ',')
+                    Text(
+                        text = "Tự xả câu lẻ khi im lặng: $idleFlushSecLabel giây",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color.Gray,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Slider(
+                        value = settings.geminiIdleFlushMs.toFloat(),
+                        onValueChange = { value ->
+                            val ms = ((value / 100f).roundToInt() * 100L).coerceIn(500L, 3_000L)
+                            SettingsRepository.update(persist = false) { it.copy(geminiIdleFlushMs = ms) }
+                        },
+                        onValueChangeFinished = {
+                            SettingsRepository.update(persist = true) { it }
+                        },
+                        valueRange = 500f..3_000f,
+                        steps = 24
+                    )
+
+                    SettingSwitchRow(
+                        title = "Tính từ đang nói dở (draft) để cắt sớm",
+                        subtitle = "Khi câu đã xong + câu đang nói chạm ${settings.geminiTriggerWords} từ, cắt ngay câu đã xong gửi lên Gemini (không cắt giữa câu nháp)",
+                        checked = settings.geminiCountDraftTowardsWords,
+                        onCheckedChange = { checked ->
+                            SettingsRepository.update { it.copy(geminiCountDraftTowardsWords = checked) }
                         }
-                    }
+                    )
+
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Tự gửi khi đủ ${settings.geminiTriggerWords} từ${if (settings.geminiCountDraftTowardsWords) " (gồm cả từ đang nói dở)" else ""} hoặc chạm trần ${settings.geminiBatchSize} câu; 1 câu dài hơn vẫn đợi hết câu. Câu lẻ ngắn tự xả sau $idleFlushSecLabel giây im lặng; OCR luôn gửi ngay.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color.Gray,
+                        modifier = Modifier.fillMaxWidth()
+                    )
 
                     Spacer(modifier = Modifier.height(14.dp))
 

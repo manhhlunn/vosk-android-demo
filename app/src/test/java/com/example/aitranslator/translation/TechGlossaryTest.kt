@@ -82,4 +82,44 @@ class TechGlossaryTest {
             TechGlossary.postprocessTranslation("AI helps anyone write code.", "AI giúp bất cứ ai viết mã.", includeTechRules = true)
         )
     }
+
+    @Test
+    fun `genre-aware glossary fixes action crime and mystery mistranslations without affecting other genres`() {
+        assertEquals(
+            "understood, call for reinforcements!",
+            TechGlossary.preprocessForMlKit(
+                "Copy that, call for backup!",
+                includeTechRules = false,
+                genre = com.example.aitranslator.settings.MovieGenre.ACTION_CRIME
+            )
+        )
+        assertEquals(
+            "Chúng ta cần chi viện ngay!",
+            TechGlossary.postprocessTranslation(
+                source = "We need backup right now!",
+                translated = "Chúng ta cần bản sao lưu ngay!",
+                includeTechRules = false,
+                genre = com.example.aitranslator.settings.MovieGenre.ACTION_CRIME
+            )
+        )
+        // Không sửa nhầm từ "sao lưu" khi nói về sao lưu dữ liệu hoặc ở thể loại khác
+        assertEquals(
+            "Sao lưu dữ liệu máy chủ ngay.",
+            TechGlossary.postprocessTranslation(
+                source = "Backup the server data now.",
+                translated = "Sao lưu dữ liệu máy chủ ngay.",
+                includeTechRules = false,
+                genre = com.example.aitranslator.settings.MovieGenre.ACTION_CRIME
+            )
+        )
+        assertEquals(
+            "Chúng ta có một manh mối mới.",
+            TechGlossary.postprocessTranslation(
+                source = "We have a new lead.",
+                translated = "Chúng ta có một khách hàng tiềm năng mới.",
+                includeTechRules = false,
+                genre = com.example.aitranslator.settings.MovieGenre.HORROR_MYSTERY
+            )
+        )
+    }
 }

@@ -387,4 +387,87 @@ class GeminiMultiKeyAndQuotaTest {
         assertEquals("Đi thôi!", (result as AiRefineResult.Success).translations[0])
         assertEquals(listOf("gemini-3.1-flash-lite", "gemini-flash-lite-latest"), triedModels)
     }
+
+    @Test
+    fun `GeminiRefiner streams partial lines early and still fails over on 429 in streaming mode`() = runTest {
+        val key1 = "AIzaStreamKeyOne"
+        val key2 = "AIzaStreamKeyTwo"
+        SettingsRepository.resetForTest(
+            SubtitleSettings(
+                aiRefineEnabled = true,
+                geminiApiKey = key1,
+                geminiApiKeys = listOf(key1, key2),
+                geminiModel = "gemini-3.1-flash-lite",
+                movieGenreCode = com.example.aitranslator.settings.MovieGenre.ACTION_CRIME.code
+            ),
+            quotaDate = "2026-12-26"
+        )
+        val receivedPartials = mutableListOf<Pair<Int, String>>()
+        val refiner = GeminiRefiner(
+            executeStreamOverride = { apiKey, _, _, onDelta ->
+                if (apiKey == key1) {
+                    GeminiHttpResponse(429, """{"error":{"message":"Quota exceeded"}}""", "60")
+                } else {
+                    onDelta("[0] Rõ rồi, ")
+                    onDelta("gọi bản sao lưu ngay!\n")
+                    onDelta("[1] Hạ vũ khí xuống!")
+                    GeminiHttpResponse(200, "", null)
+                }
+            }
+        )
+
+        val result = refiner.refineDialogueBatch(
+            context = emptyList(),
+            targets = listOf(
+                AiTargetItem(0, "Copy that, call for backup now!", ""),
+                AiTargetItem(1, "Stand down!", "")
+            ),
+            sourceLanguage = SourceLanguage.ENGLISH,
+            onPartialResult = { id, text, _ -> receivedPartials.add(id to text) }
+        )
+
+        assertTrue(result is AiRefineResult.Success)
+        val success = result as AiRefineResult.Success
+        assertEquals(
+            listOf(
+                0 to "Rõ rồi, gọi chi viện ngay!",
+                1 to "Hạ vũ khí xuống!"
+            ),
+            receivedPartials
+        )
+        assertEquals("Rõ rồi, gọi chi viện ngay!", success.translations[0])
+        assertEquals("Hạ vũ khí xuống!", success.translations[1])
+    }
+
+    @Test
+    fun `GeminiRefiner uses 6s read timeout for Flash-Lite models and 15s for slower or deeper models`() {
+        assertEquals(
+            GeminiRefiner.FAST_MODEL_READ_TIMEOUT_SECONDS,
+            GeminiRefiner.readTimeoutSecondsFor("gemini-3.1-flash-lite")
+        )
+        assertEquals(
+            GeminiRefiner.FAST_MODEL_READ_TIMEOUT_SECONDS,
+            GeminiRefiner.readTimeoutSecondsFor("gemini-3.5-flash-lite")
+        )
+        assertEquals(
+            GeminiRefiner.FAST_MODEL_READ_TIMEOUT_SECONDS,
+            GeminiRefiner.readTimeoutSecondsFor("gemini-flash-lite-latest")
+        )
+        assertEquals(
+            GeminiRefiner.EXTENDED_MODEL_READ_TIMEOUT_SECONDS,
+            GeminiRefiner.readTimeoutSecondsFor("gemini-3.6-flash")
+        )
+        assertEquals(
+            GeminiRefiner.EXTENDED_MODEL_READ_TIMEOUT_SECONDS,
+            GeminiRefiner.readTimeoutSecondsFor("gemini-4-hydrogen")
+        )
+        assertEquals(
+            GeminiRefiner.EXTENDED_MODEL_READ_TIMEOUT_SECONDS,
+            GeminiRefiner.readTimeoutSecondsFor("gemini-4-neon")
+        )
+        assertEquals(
+            GeminiRefiner.EXTENDED_MODEL_READ_TIMEOUT_SECONDS,
+            GeminiRefiner.readTimeoutSecondsFor("gemini-3-flash-preview")
+        )
+    }
 }

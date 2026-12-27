@@ -6,6 +6,7 @@ import com.example.aitranslator.BuildConfig
 import com.example.aitranslator.settings.SettingsRepository
 import com.example.aitranslator.settings.SourceLanguage
 import com.example.aitranslator.translation.AiDialogueBatcher
+import com.example.aitranslator.translation.SubtitleDisplaySegment
 import com.example.aitranslator.translation.TranslationPipeline
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -65,6 +66,14 @@ class LiveCaptionCoordinator internal constructor(
         clockMs = { System.currentTimeMillis() }
     )
 
+    internal data class RollingEntry(
+        val source: String,
+        val key: String,
+        val translation: String? = null,
+        val isAiRefined: Boolean = false,
+        val isSettled: Boolean = false
+    )
+
     companion object {
         private const val TAG = "AITranslator"
         private const val AUTO_CLEAR_DELAY_MS = 12_000L
@@ -72,6 +81,7 @@ class LiveCaptionCoordinator internal constructor(
         private const val MOVIE_DRAFT_DEBOUNCE_CJK_MS = 500L
         private const val MOVIE_DRAFT_MAX_WAIT_MS = 1_000L
         private const val GOOGLE_UPGRADE_GRACE_MS = 260L
+        const val MAX_ROLLING_HISTORY_SENTENCES = TranslationPipeline.ROLLING_HISTORY_MAX_SENTENCES
 
         private val ENGLISH_TRAILING_STOPWORDS = setOf(
             "a", "an", "the", "to", "of", "in", "on", "at", "for", "and", "or", "but",
@@ -116,8 +126,7 @@ class LiveCaptionCoordinator internal constructor(
         internal fun isCompleteSentence(
             line: String,
             index: Int,
-            totalLines: Int,
-            sourceLanguage: SourceLanguage = SourceLanguage.ENGLISH
+            totalLines: Int
         ): Boolean {
             val t = line.trim()
             if (t.isEmpty()) return false
@@ -127,8 +136,7 @@ class LiveCaptionCoordinator internal constructor(
             ) {
                 return true
             }
-            val minUnits = if (sourceLanguage.usesSpaceSeparatedWords) 2 else 3
-            return index < totalLines - 1 && countUnits(t, sourceLanguage) >= minUnits
+            return index < totalLines - 1
         }
 
         internal fun isCacheWorthy(line: String, index: Int, totalLines: Int): Boolean {
@@ -165,54 +173,264 @@ class LiveCaptionCoordinator internal constructor(
             return false
         }
 
-        /**
-         * Chọn tối đa [maxLines] dòng hiển thị.
-         * Trong Movie Mode (khi không skipDebounce), nếu câu mới cuối cùng chỉ có 1 từ EN (hoặc < 3 ký tự CJK)
-         * và chưa kết thúc câu thì tạm bỏ dòng nháp quá ngắn này TRƯỚC khi cắt [maxLines],
-         * tránh đẩy mất dòng trên (gây tụt 2 dòng -> 1 dòng -> 2 dòng) và tránh lưu nháp rác ("Và").
-         */
-        internal fun selectDisplayLines(
-            allLines: List<String>,
-            maxLines: Int,
-            movieMode: Boolean,
-            skipDebounce: Boolean,
+        private fun isKeyExtension(
+            baseKey: String,
+            candidateKey: String,
             sourceLanguage: SourceLanguage
-        ): List<String> {
-            if (allLines.isEmpty()) return emptyList()
-            val effective = if (movieMode && !skipDebounce) {
-                val last = allLines.last()
-                val lastComplete = isCompleteSentence(last, allLines.lastIndex, allLines.size, sourceLanguage)
-                val minUnits = if (sourceLanguage.usesSpaceSeparatedWords) 2 else 3
-                if (!lastComplete && countUnits(last, sourceLanguage) < minUnits) {
-                    allLines.dropLast(1)
-                } else {
-                    allLines
-                }
+        ): Boolean {
+            if (candidateKey.length <= baseKey.length) return false
+            return if (sourceLanguage.usesSpaceSeparatedWords) {
+                candidateKey.startsWith("$baseKey ")
             } else {
-                allLines
+                baseKey.length >= 2 && candidateKey.startsWith(baseKey)
             }
-            return effective.takeLast(maxLines)
+        }
+
+        private fun isLikelyAsrRevision(
+            oldKey: String,
+            newKey: String,
+            sourceLanguage: SourceLanguage
+        ): Boolean {
+            if (oldKey == newKey) return true
+            if (isKeyExtension(oldKey, newKey, sourceLanguage) || isKeyExtension(newKey, oldKey, sourceLanguage)) {
+                return true
+            }
+            return if (sourceLanguage.usesSpaceSeparatedWords) {
+                val oldWords = oldKey.split(' ').filter { it.isNotEmpty() }.toSet()
+                val newWords = newKey.split(' ').filter { it.isNotEmpty() }.toSet()
+                if (oldWords.isEmpty() || newWords.isEmpty()) return false
+                val common = oldWords.count { it in newWords }
+                val minSize = minOf(oldWords.size, newWords.size)
+                common >= 1 && (common * 2 >= minSize || common >= 2)
+            } else {
+                val oldChars = oldKey.filterNot { it.isWhitespace() }.toSet()
+                val newChars = newKey.filterNot { it.isWhitespace() }.toSet()
+                if (oldChars.isEmpty() || newChars.isEmpty()) return false
+                val common = oldChars.count { it in newChars }
+                val minSize = minOf(oldChars.size, newChars.size)
+                common >= 2 && common * 2 >= minSize
+            }
+        }
+
+        /**
+         * Gộp các câu đã hoàn tất từ khung Live Caption mới vào bộ đệm lịch sử cuộn (~15 câu gần nhất)
+         * để không mất nội dung trước đó khi xuất hiện nhiều câu rất ngắn ("Ok.", "Hey.", "Ừ.").
+         */
+        internal fun mergeIntoRollingHistory(
+            existing: List<RollingEntry>,
+            incomingSources: List<String>,
+            sourceLanguage: SourceLanguage = SourceLanguage.ENGLISH,
+            maxEntries: Int = MAX_ROLLING_HISTORY_SENTENCES,
+            activeDraftSource: String? = null,
+            popReopenedLast: Boolean = true
+        ): List<RollingEntry> {
+            val draftKey = activeDraftSource?.trim()?.takeIf { it.isNotEmpty() }?.let { normalizeCacheKey(it) } ?: ""
+            val incoming = incomingSources.mapNotNull { raw ->
+                val trimmed = raw.trim()
+                val key = normalizeCacheKey(trimmed)
+                if (trimmed.isEmpty() || key.isEmpty()) null else RollingEntry(source = trimmed, key = key)
+            }
+            if (incoming.isEmpty()) {
+                if (existing.isEmpty()) return emptyList()
+                val lastKey = existing.last().key
+                val draftReopensLast = draftKey.isNotEmpty() &&
+                    (draftKey == lastKey || isKeyExtension(lastKey, draftKey, sourceLanguage))
+                val trimmedExisting = if (draftReopensLast && popReopenedLast) existing.dropLast(1) else existing
+                return trimmedExisting.takeLast(maxEntries)
+            }
+            if (existing.isEmpty()) return incoming.takeLast(maxEntries)
+
+            val result = existing.toMutableList()
+
+            // 1. Tìm đoạn hậu tố dài nhất của lịch sử khớp với tiền tố của khung mới
+            val maxOverlap = minOf(result.size, incoming.size)
+            var overlap = 0
+            for (k in maxOverlap downTo 1) {
+                var matches = true
+                for (i in 0 until k) {
+                    if (result[result.size - k + i].key != incoming[i].key) {
+                        matches = false
+                        break
+                    }
+                }
+                if (matches) {
+                    overlap = k
+                    break
+                }
+            }
+
+            if (overlap > 0) {
+                for (i in 0 until overlap) {
+                    val idx = result.size - overlap + i
+                    result[idx] = result[idx].copy(source = incoming[i].source)
+                }
+                result.addAll(incoming.drop(overlap))
+            } else {
+                // 2. Khớp lùi về trước câu cuối của lịch sử:
+                //    - Khi ASR bỏ dấu chấm tạm để mở lại câu cuối thành nháp ([A, B, C.] -> [A, B] + nháp "C...")
+                //    - Hoặc khi ASR sửa nhẹ câu cuối vừa chốt ([A, B, C] -> [A, B, C'])
+                var handledTailRevision = false
+                if (result.size >= 2) {
+                    val maxTailOverlap = minOf(result.size - 1, incoming.size)
+                    var tailOverlap = 0
+                    for (k in maxTailOverlap downTo 1) {
+                        var matches = true
+                        for (i in 0 until k) {
+                            if (result[result.size - 1 - k + i].key != incoming[i].key) {
+                                matches = false
+                                break
+                            }
+                        }
+                        if (matches) {
+                            tailOverlap = k
+                            break
+                        }
+                    }
+
+                    if (tailOverlap > 0) {
+                        val baseIdx = result.size - 1 - tailOverlap
+                        if (tailOverlap == incoming.size) {
+                            val lastKey = result.last().key
+                            val draftReopensLast = draftKey.isNotEmpty() &&
+                                (draftKey == lastKey || isKeyExtension(lastKey, draftKey, sourceLanguage))
+                            if (draftReopensLast) {
+                                for (i in 0 until tailOverlap) {
+                                    result[baseIdx + i] = result[baseIdx + i].copy(source = incoming[i].source)
+                                }
+                                if (popReopenedLast) {
+                                    result.removeAt(result.lastIndex)
+                                }
+                                handledTailRevision = true
+                            } else if (tailOverlap >= 2) {
+                                for (i in 0 until tailOverlap) {
+                                    result[baseIdx + i] = result[baseIdx + i].copy(source = incoming[i].source)
+                                }
+                                handledTailRevision = true
+                            }
+                        } else {
+                            val replacement = incoming[tailOverlap]
+                            val isRevision = tailOverlap >= 2 ||
+                                isLikelyAsrRevision(result.last().key, replacement.key, sourceLanguage)
+                            if (isRevision) {
+                                for (i in 0 until tailOverlap) {
+                                    result[baseIdx + i] = result[baseIdx + i].copy(source = incoming[i].source)
+                                }
+                                result[result.lastIndex] = replacement
+                                result.addAll(incoming.drop(tailOverlap + 1))
+                                handledTailRevision = true
+                            }
+                        }
+                    }
+                }
+
+                if (!handledTailRevision) {
+                    // 3. Nếu ASR sửa nhẹ 1 câu ở giữa khung nhưng câu sau vẫn khớp với cuối lịch sử
+                    val anchorInIncoming = (1 until incoming.size).lastOrNull { idx ->
+                        incoming[idx].key == result.last().key
+                    }
+                    if (anchorInIncoming != null) {
+                        val replaceCount = minOf(anchorInIncoming + 1, result.size)
+                        val startReplaceIdx = result.size - replaceCount
+                        val alignedIncomingStart = anchorInIncoming + 1 - replaceCount
+                        for (offset in 0 until replaceCount) {
+                            val inc = incoming[alignedIncomingStart + offset]
+                            val prev = result[startReplaceIdx + offset]
+                            result[startReplaceIdx + offset] = if (prev.key == inc.key) {
+                                prev.copy(source = inc.source)
+                            } else {
+                                inc
+                            }
+                        }
+                        result.addAll(incoming.drop(anchorInIncoming + 1))
+                    } else {
+                        // 4. Nếu ASR nối dài câu cuối cùng thay vì tách câu mới (vd: "I went." -> "I went home.")
+                        val lastKey = result.last().key
+                        val firstIncoming = incoming.first()
+                        if (isKeyExtension(lastKey, firstIncoming.key, sourceLanguage)) {
+                            result[result.lastIndex] = firstIncoming
+                            result.addAll(incoming.drop(1))
+                        } else {
+                            result.addAll(incoming)
+                        }
+                    }
+                }
+            }
+
+            return if (result.size > maxEntries) result.takeLast(maxEntries) else result
         }
     }
 
     private data class CachedLine(
         val translation: String,
         val isHighQuality: Boolean,
-        val isAiRefined: Boolean = false
+        val isAiRefined: Boolean = false,
+        val isSettled: Boolean = false
     )
 
     private val liveCaptionLineCache = SimpleLruCache<String, CachedLine>(cacheCapacity)
     private val draftLineCache = SimpleLruCache<String, String>(60)
     private val pendingGoogleJobs = ConcurrentHashMap<String, Job>()
+    private val historyStateMutex = Mutex()
     private val overlayDisplayMutex = Mutex()
     private val languageGeneration = AtomicLong(0L)
+    private val historyEpoch = AtomicLong(0L)
 
     init {
         translationPipeline.attachLiveCaptionAdapter(
             onInput = { data, skipDebounce -> handleCaptionData(data, skipDebounce) },
             resolveTranslation = { key -> liveCaptionLineCache.get(key)?.translation },
-            onAiBatchRefined = { refinedItems, duration -> handleAiBatchRefined(refinedItems, duration) }
+            onAiBatchRefined = { refinedItems, duration -> handleAiBatchRefined(refinedItems, duration) },
+            onKeysSettledWithoutAi = { keys -> handleKeysSettledWithoutAi(keys) }
         )
+    }
+
+    private suspend fun handleKeysSettledWithoutAi(keys: Set<String>) {
+        if (!isLiveCaptionActive() || keys.isEmpty()) return
+        for (key in keys) {
+            val cached = liveCaptionLineCache.get(key)
+            if (cached != null && !cached.isSettled) {
+                liveCaptionLineCache.put(key, cached.copy(isSettled = true))
+            }
+        }
+
+        // Cứu hộ ML Kit cho các câu ở chế độ 100% AI chưa từng dịch nhanh mà AI + HTTP đều lỗi
+        val missingEntries = historyStateMutex.withLock {
+            committedHistory
+                .filter { entry ->
+                    entry.key in keys &&
+                        entry.translation.isNullOrBlank() &&
+                        liveCaptionLineCache.get(entry.key) == null
+                }
+                .distinctBy { it.key }
+        }
+        val emergencyTranslations = HashMap<String, String>()
+        for (entry in missingEntries) {
+            val fallbackVi = translationPipeline.translateFast(entry.source)
+            if (!fallbackVi.isNullOrBlank()) {
+                emergencyTranslations[entry.key] = fallbackVi
+                liveCaptionLineCache.put(
+                    entry.key,
+                    CachedLine(fallbackVi, isHighQuality = false, isAiRefined = false, isSettled = true)
+                )
+            }
+        }
+
+        var updatedVisible = false
+        historyStateMutex.withLock {
+            committedHistory = committedHistory.map { entry ->
+                if (entry.key in keys && !entry.isSettled) {
+                    updatedVisible = true
+                    val resolved = entry.translation?.takeIf { it.isNotBlank() }
+                        ?: emergencyTranslations[entry.key]?.let { adaptEndingPunctuation(entry.source, it) }
+                    entry.copy(translation = resolved, isSettled = true)
+                } else {
+                    entry
+                }
+            }
+        }
+        if (updatedVisible && isLiveCaptionActive()) {
+            refreshOverlay()
+        }
     }
 
     private suspend fun handleAiBatchRefined(
@@ -220,35 +438,90 @@ class LiveCaptionCoordinator internal constructor(
         duration: Long
     ) {
         if (!isLiveCaptionActive()) return
-        var updatedVisible = false
-        val currentLines = latestCaptionLines
-        val visibleKeys = currentLines.map { normalizeCacheKey(it) }.toSet()
+        val refinedMap = HashMap<String, CachedLine>(refinedItems.size)
 
         for (item in refinedItems) {
             val isAi = item.engineTag != "GOOGLE_HTTP_FALLBACK"
-            liveCaptionLineCache.put(
-                item.key,
-                CachedLine(item.translated, isHighQuality = true, isAiRefined = isAi)
+            val cachedLine = CachedLine(
+                translation = item.translated,
+                isHighQuality = true,
+                isAiRefined = isAi,
+                isSettled = true
             )
+            liveCaptionLineCache.put(item.key, cachedLine)
+            refinedMap[item.key] = cachedLine
             LiveCaptionLogger.logTranslateResult(
                 item.sourceText, item.translated, duration, isCached = true, engine = item.engineTag
             )
-            if (item.key in visibleKeys) updatedVisible = true
+        }
+
+        var updatedVisible = false
+        historyStateMutex.withLock {
+            committedHistory = committedHistory.map { entry ->
+                val refined = refinedMap[entry.key]
+                if (refined != null) {
+                    updatedVisible = true
+                    entry.copy(
+                        translation = adaptEndingPunctuation(entry.source, refined.translation),
+                        isAiRefined = refined.isAiRefined,
+                        isSettled = true
+                    )
+                } else {
+                    entry
+                }
+            }
         }
 
         if (updatedVisible && isLiveCaptionActive()) {
-            refreshOverlay(currentLines)
+            refreshOverlay()
         }
     }
 
     @Volatile
-    private var latestCaptionLines: List<String> = emptyList()
+    private var committedHistory: List<RollingEntry> = emptyList()
+
+    @Volatile
+    private var activeDraftLine: String? = null
     private var liveCaptionAutoClearJob: Job? = null
     private var liveCaptionTranslationJob: Job? = null
-    private var lastDisplayedVietnamese: String = ""
+    private var lastDisplayedSegments: List<SubtitleDisplaySegment> = emptyList()
     private var lastDisplayedHasDraft: Boolean = false
     private var lastDraftSourceLine: String = ""
     private var firstPendingDraftTimeMs: Long = 0L
+
+    private fun hydrateHistoryEntries(entries: List<RollingEntry>): List<RollingEntry> =
+        entries.map { entry ->
+            val cached = liveCaptionLineCache.get(entry.key)
+            val alreadyRefined = entry.isAiRefined || cached?.isAiRefined == true
+            val settled = entry.isSettled ||
+                cached?.isSettled == true ||
+                !translationPipeline.willSentenceAwaitAi(entry.source, alreadyRefined = alreadyRefined)
+            if (cached != null && (!entry.isAiRefined || cached.isAiRefined)) {
+                entry.copy(
+                    translation = adaptEndingPunctuation(entry.source, cached.translation),
+                    isAiRefined = cached.isAiRefined,
+                    isSettled = settled
+                )
+            } else if (settled != entry.isSettled) {
+                entry.copy(isSettled = settled)
+            } else {
+                entry
+            }
+        }
+
+    private suspend fun hydrateCommittedHistory() {
+        historyStateMutex.withLock {
+            committedHistory = hydrateHistoryEntries(committedHistory)
+        }
+    }
+
+    private suspend fun clearHistoryStateLockedAndBumpEpoch() {
+        historyStateMutex.withLock {
+            historyEpoch.incrementAndGet()
+            committedHistory = emptyList()
+            activeDraftLine = null
+        }
+    }
 
     suspend fun handleCaptionData(captionData: CaptionData, skipDebounce: Boolean = false) {
         if (!isLiveCaptionActive()) return
@@ -260,16 +533,18 @@ class LiveCaptionCoordinator internal constructor(
             LiveCaptionLogger.logOverlayCleared("LiveCaption đóng / isVisible=false")
             liveCaptionAutoClearJob?.cancel()
             liveCaptionTranslationJob?.cancel()
+            translationPipeline.updateAiActiveDraft(null)
             lastDraftSourceLine = ""
             firstPendingDraftTimeMs = 0L
+            clearHistoryStateLockedAndBumpEpoch()
             overlayDisplayMutex.withLock {
-                latestCaptionLines = emptyList()
-                lastDisplayedVietnamese = ""
+                lastDisplayedSegments = emptyList()
                 lastDisplayedHasDraft = false
                 translationPipeline.updateDirectSubtitle(
                     "",
                     hasDraftLastLine = false,
-                    reason = "LIVE_CAPTION_HIDDEN"
+                    reason = "LIVE_CAPTION_HIDDEN",
+                    segments = emptyList()
                 )
             }
             return
@@ -283,16 +558,18 @@ class LiveCaptionCoordinator internal constructor(
         liveCaptionAutoClearJob = scope.launch {
             delay(AUTO_CLEAR_DELAY_MS)
             LiveCaptionLogger.logOverlayCleared("Im lặng không có phụ đề mới")
+            translationPipeline.updateAiActiveDraft(null)
             lastDraftSourceLine = ""
             firstPendingDraftTimeMs = 0L
+            clearHistoryStateLockedAndBumpEpoch()
             overlayDisplayMutex.withLock {
-                latestCaptionLines = emptyList()
-                lastDisplayedVietnamese = ""
+                lastDisplayedSegments = emptyList()
                 lastDisplayedHasDraft = false
                 translationPipeline.updateDirectSubtitle(
                     "",
                     hasDraftLastLine = false,
-                    reason = "LIVE_CAPTION_HIDDEN"
+                    reason = "LIVE_CAPTION_HIDDEN",
+                    segments = emptyList()
                 )
             }
         }
@@ -302,52 +579,187 @@ class LiveCaptionCoordinator internal constructor(
         }
 
         val settings = SettingsRepository.settings.value
-        val maxLines = settings.maxSubtitleLines.coerceIn(2, 4)
         val lang = translationPipeline.currentSourceLanguage
         val allLines = text.split("\n")
             .map { it.trim() }
             .filter { it.isNotEmpty() }
-        val lines = selectDisplayLines(
-            allLines = allLines,
-            maxLines = maxLines,
-            movieMode = settings.movieMode,
-            skipDebounce = skipDebounce,
-            sourceLanguage = lang
-        )
-        if (lines.isEmpty()) return
+        if (allLines.isEmpty()) return
 
-        latestCaptionLines = lines
-        val allCached = lines.all { liveCaptionLineCache.get(normalizeCacheKey(it)) != null }
+        val lastRawComplete = isCompleteSentence(allLines.last(), allLines.lastIndex, allLines.size)
+        val incomingCommitted = if (lastRawComplete) allLines else allLines.dropLast(1)
+        val rawDraft = if (lastRawComplete) null else allLines.last()
 
-        if (allCached) {
+        val directAiOnly = translationPipeline.isDirectAiOnlyActive()
+        val (committedSnapshot, clearedOldDraft) = historyStateMutex.withLock {
+            val prevHadDraft = activeDraftLine != null
+            committedHistory = hydrateHistoryEntries(
+                mergeIntoRollingHistory(
+                    existing = committedHistory,
+                    incomingSources = incomingCommitted,
+                    sourceLanguage = lang,
+                    maxEntries = MAX_ROLLING_HISTORY_SENTENCES,
+                    activeDraftSource = rawDraft,
+                    popReopenedLast = !directAiOnly
+                )
+            )
+            if (directAiOnly) {
+                activeDraftLine = null
+            }
+            committedHistory to (directAiOnly && prevHadDraft)
+        }
+
+        // Báo câu đang nói dở cho AI batcher để cắt sớm các câu đã hoàn chỉnh khi pending + draft >= ngưỡng từ
+        // (bỏ qua nếu rawDraft chỉ là ASR mở lại chính câu cuối cùng vừa chốt)
+        val draftReopensLast = rawDraft != null && committedSnapshot.isNotEmpty() && run {
+            val dKey = normalizeCacheKey(rawDraft)
+            val lastKey = committedSnapshot.last().key
+            dKey == lastKey || isKeyExtension(lastKey, dKey, lang)
+        }
+        translationPipeline.updateAiActiveDraft(if (draftReopensLast) null else rawDraft)
+
+        // Chế độ 100% AI: bỏ hoàn toàn dịch nháp đang nói dở & đẩy thẳng câu hoàn tất vào AI (0ms debounce, không qua ML Kit)
+        if (directAiOnly) {
             lastDraftSourceLine = ""
             firstPendingDraftTimeMs = 0L
-            lines.forEachIndexed { idx, line ->
+            val unsettledHistoryEntries = committedSnapshot.filter { entry ->
+                val cached = liveCaptionLineCache.get(entry.key)
+                val alreadySettled = entry.isSettled || cached?.isAiRefined == true || cached?.isSettled == true
+                !alreadySettled && translationPipeline.willSentenceAwaitAi(entry.source, alreadyRefined = false)
+            }
+            if (incomingCommitted.isEmpty() && !clearedOldDraft && unsettledHistoryEntries.isEmpty()) return
+
+            val gen = languageGeneration.get()
+            val enqueuedKeys = HashSet<String>()
+            for (entry in unsettledHistoryEntries) {
+                if (enqueuedKeys.add(entry.key)) {
+                    val cachedVi = liveCaptionLineCache.get(entry.key)?.translation ?: entry.translation.orEmpty()
+                    recordDialogueAndMaybeEnqueueAi(entry.source, entry.key, currentVi = cachedVi)
+                }
+            }
+            for (line in incomingCommitted) {
+                val key = normalizeCacheKey(line)
+                if (!enqueuedKeys.add(key)) continue
+                val cached = liveCaptionLineCache.get(key)
+                val alreadySettled = cached != null && (cached.isAiRefined || cached.isSettled)
+                if (alreadySettled) continue
+                if (translationPipeline.willSentenceAwaitAi(line, alreadyRefined = false)) {
+                    recordDialogueAndMaybeEnqueueAi(line, key, currentVi = cached?.translation.orEmpty())
+                }
+            }
+
+            // Quét toàn bộ committedSnapshot để không đánh rơi câu ngắn miễn AI ("Ok.") nếu job cũ vừa bị hủy
+            val needFastForTrivial = committedSnapshot
+                .filter { entry ->
+                    entry.translation.isNullOrBlank() &&
+                        liveCaptionLineCache.get(entry.key) == null &&
+                        !translationPipeline.willSentenceAwaitAi(entry.source, alreadyRefined = false)
+                }
+                .distinctBy { it.key }
+                .mapIndexed { idx, entry -> idx to entry.source }
+
+            if (needFastForTrivial.isNotEmpty()) {
+                liveCaptionTranslationJob?.cancel()
+                liveCaptionTranslationJob = scope.launch {
+                    if (gen != languageGeneration.get()) return@launch
+                    val needGoogleFallback = mutableListOf<Pair<Int, String>>()
+                    val fallbackLock = Mutex()
+                    coroutineScope {
+                        needFastForTrivial.map { (idx, line) ->
+                            async {
+                                val ok = translateLineFastOrCached(line, idx, needFastForTrivial.size, gen, waitForFastGoogle = false)
+                                if (!ok) {
+                                    fallbackLock.withLock { needGoogleFallback.add(idx to line) }
+                                }
+                            }
+                        }.awaitAll()
+                    }
+                    if (gen != languageGeneration.get()) return@launch
+                    if (needGoogleFallback.isNotEmpty()) {
+                        val sortedMissing = needGoogleFallback.sortedBy { it.first }
+                        val batchResults = translationPipeline.translateAccurateBatch(sortedMissing.map { it.second })
+                        if (gen != languageGeneration.get()) return@launch
+                        sortedMissing.forEachIndexed { batchIdx, (_, line) ->
+                            val translated = batchResults[batchIdx] ?: translationPipeline.translateAccurate(line)
+                            if (!translated.isNullOrBlank()) {
+                                val key = normalizeCacheKey(line)
+                                liveCaptionLineCache.put(key, CachedLine(translated, isHighQuality = true, isSettled = true))
+                            }
+                        }
+                    }
+                    hydrateCommittedHistory()
+                    refreshOverlay()
+                }
+            } else {
+                refreshOverlay()
+            }
+            return
+        }
+
+        val skipUnstableDraft = rawDraft != null &&
+            settings.movieMode &&
+            !skipDebounce &&
+            shouldSkipUnstableDraft(rawDraft, lastDraftSourceLine, lang)
+
+        val preservedPrevDraft = if (skipUnstableDraft) {
+            val prevDraft = lastDraftSourceLine
+            if (
+                prevDraft.isNotEmpty() &&
+                rawDraft.trim().lowercase(Locale.ROOT).startsWith("${prevDraft.trim().lowercase(Locale.ROOT)} ")
+            ) {
+                prevDraft
+            } else {
+                null
+            }
+        } else {
+            null
+        }
+
+        val translatableDraft = if (skipUnstableDraft) null else rawDraft
+        historyStateMutex.withLock {
+            activeDraftLine = translatableDraft ?: preservedPrevDraft
+        }
+
+        val linesToProcess = buildList {
+            addAll(incomingCommitted)
+            if (translatableDraft != null) add(translatableDraft)
+        }
+        val effectiveDraftPresent = translatableDraft != null
+
+        if (linesToProcess.isEmpty()) {
+            refreshOverlay()
+            return
+        }
+
+        val allCached = linesToProcess.all { liveCaptionLineCache.get(normalizeCacheKey(it)) != null }
+
+        if (allCached) {
+            if (!effectiveDraftPresent) {
+                lastDraftSourceLine = preservedPrevDraft ?: ""
+            } else {
+                lastDraftSourceLine = translatableDraft
+            }
+            firstPendingDraftTimeMs = 0L
+            linesToProcess.forEachIndexed { idx, line ->
                 val key = normalizeCacheKey(line)
                 val cached = liveCaptionLineCache.get(key)
                 if (cached != null) {
                     LiveCaptionLogger.logTranslateCacheHit(line, adaptEndingPunctuation(line, cached.translation))
                     if (translationPipeline.shouldUseGoogleHttpDirectly()) {
-                        scheduleGoogleUpgradeIfNeeded(line, idx, lines.size)
+                        scheduleGoogleUpgradeIfNeeded(line, idx, linesToProcess.size)
+                    } else if (
+                        !cached.isAiRefined &&
+                        !cached.isSettled &&
+                        isCompleteSentence(line, idx, linesToProcess.size) &&
+                        translationPipeline.willSentenceAwaitAi(line, alreadyRefined = false)
+                    ) {
+                        recordDialogueAndMaybeEnqueueAi(line, key, cached.translation)
                     }
                 }
             }
-            refreshOverlay(lines)
+            hydrateCommittedHistory()
+            refreshOverlay()
         } else {
-            val lastLine = lines.last()
-            val lastLineComplete = isCompleteSentence(lastLine, lines.lastIndex, lines.size, lang)
-
-            // Nếu các dòng trên đều đã cache và dòng cuối chỉ là từ nối/nháp quá ngắn trong Movie Mode -> giữ nguyên bản nháp trước, tránh nháy mất chữ
-            if (settings.movieMode && !skipDebounce && !lastLineComplete) {
-                val upperAllCached = lines.dropLast(1).all { liveCaptionLineCache.get(normalizeCacheKey(it)) != null }
-                if (upperAllCached && shouldSkipUnstableDraft(lastLine, lastDraftSourceLine, lang)) {
-                    val prevDraft = lastDraftSourceLine
-                    val keepsPrevDraft = prevDraft.isNotEmpty() &&
-                        lastLine.trim().lowercase(Locale.ROOT).startsWith("${prevDraft.trim().lowercase(Locale.ROOT)} ")
-                    refreshOverlay(lines, fallbackLastDraftSource = if (keepsPrevDraft) prevDraft else null)
-                    return
-                }
-            }
+            val lastLineComplete = !effectiveDraftPresent
 
             if (lastLineComplete || skipDebounce || !settings.movieMode) {
                 firstPendingDraftTimeMs = 0L
@@ -386,9 +798,9 @@ class LiveCaptionCoordinator internal constructor(
                 val fallbackLock = Mutex()
 
                 coroutineScope {
-                    lines.mapIndexed { idx, line ->
+                    linesToProcess.mapIndexed { idx, line ->
                         async {
-                            val ok = translateLineFastOrCached(line, idx, lines.size, gen, waitForFastGoogle)
+                            val ok = translateLineFastOrCached(line, idx, linesToProcess.size, gen, waitForFastGoogle)
                             if (!ok) {
                                 fallbackLock.withLock { needGoogleFallback.add(idx to line) }
                             }
@@ -411,16 +823,20 @@ class LiveCaptionCoordinator internal constructor(
                         if (gen != languageGeneration.get()) return@launch
                         if (!translated.isNullOrBlank()) {
                             val key = normalizeCacheKey(line)
-                            val willCache = isCacheWorthy(line, origIdx, lines.size)
+                            val willCache = isCacheWorthy(line, origIdx, linesToProcess.size)
                             if (willCache) {
                                 if (liveCaptionLineCache.get(key)?.isAiRefined != true) {
-                                    liveCaptionLineCache.put(key, CachedLine(translated, isHighQuality = true))
+                                    val settled = !translationPipeline.willSentenceAwaitAi(line, alreadyRefined = false)
+                                    liveCaptionLineCache.put(
+                                        key,
+                                        CachedLine(translated, isHighQuality = true, isSettled = settled)
+                                    )
                                 }
                             } else {
                                 draftLineCache.put(key, translated)
                             }
                             LiveCaptionLogger.logTranslateResult(line, translated, duration, willCache, "GOOGLE_HTTP")
-                            if (isCompleteSentence(line, origIdx, lines.size, lang)) {
+                            if (isCompleteSentence(line, origIdx, linesToProcess.size)) {
                                 recordDialogueAndMaybeEnqueueAi(line, key, translated)
                             }
                         } else {
@@ -429,9 +845,10 @@ class LiveCaptionCoordinator internal constructor(
                     }
                 }
 
-                lastDraftSourceLine = if (lastLineComplete) "" else lastLine
+                hydrateCommittedHistory()
+                lastDraftSourceLine = translatableDraft ?: preservedPrevDraft ?: ""
                 firstPendingDraftTimeMs = 0L
-                refreshOverlay(lines)
+                refreshOverlay()
             }
         }
     }
@@ -467,7 +884,11 @@ class LiveCaptionCoordinator internal constructor(
 
             if (willCache) {
                 if (liveCaptionLineCache.get(key)?.isAiRefined != true) {
-                    liveCaptionLineCache.put(key, CachedLine(translated, isHighQuality = isHighQ))
+                    val settled = !translationPipeline.willSentenceAwaitAi(line, alreadyRefined = false)
+                    liveCaptionLineCache.put(
+                        key,
+                        CachedLine(translated, isHighQuality = isHighQ, isSettled = settled)
+                    )
                 }
             } else {
                 draftLineCache.put(key, translated)
@@ -491,7 +912,7 @@ class LiveCaptionCoordinator internal constructor(
                 }
             }
             // Nếu không dùng Google HTTP trực tiếp (Gemini / Local AI đang bật) hoặc Google chưa kịp xong -> đẩy vào AI ngay
-            if (!upgradedDirectly && isCompleteSentence(line, idx, totalLines, lang)) {
+            if (!upgradedDirectly && isCompleteSentence(line, idx, totalLines)) {
                 recordDialogueAndMaybeEnqueueAi(line, key, translated)
             }
             true
@@ -504,42 +925,64 @@ class LiveCaptionCoordinator internal constructor(
         }
     }
 
-    private suspend fun refreshOverlay(lines: List<String>, fallbackLastDraftSource: String? = null) {
-        if (lines.isEmpty()) return
-        val lang = translationPipeline.currentSourceLanguage
-        val translatedList = lines.mapIndexedNotNull { idx, line ->
-            val key = normalizeCacheKey(line)
-            val cached = liveCaptionLineCache.get(key)
-            if (cached != null) {
-                val adapted = adaptEndingPunctuation(line, cached.translation)
-                TranslationPipeline.formatDisplayTranslation(adapted, cached.isAiRefined)
-            } else if (idx == lines.lastIndex && !fallbackLastDraftSource.isNullOrEmpty()) {
-                val prevKey = normalizeCacheKey(fallbackLastDraftSource)
-                draftLineCache.get(prevKey)?.let { adaptEndingPunctuation(fallbackLastDraftSource, it) }
-                    ?: draftLineCache.get(key)?.let { adaptEndingPunctuation(line, it) }
-            } else {
-                draftLineCache.get(key)?.let { adaptEndingPunctuation(line, it) }
+    private suspend fun refreshOverlay() {
+        val (snapshotHistory, draftSource, renderEpoch) = historyStateMutex.withLock {
+            Triple(committedHistory, activeDraftLine, historyEpoch.get())
+        }
+        if (snapshotHistory.isEmpty() && draftSource == null) return
+
+        val displaySegments = buildList {
+            for (entry in snapshotHistory) {
+                val cached = liveCaptionLineCache.get(entry.key)
+                val keepEntryAi = entry.isAiRefined && !entry.translation.isNullOrBlank() && cached?.isAiRefined != true
+                val rawVi = if (keepEntryAi) entry.translation else (cached?.translation ?: entry.translation)
+                val isAiRefined = if (keepEntryAi) true else (cached?.isAiRefined ?: entry.isAiRefined)
+                val isSettled = entry.isSettled ||
+                    cached?.isSettled == true ||
+                    !translationPipeline.willSentenceAwaitAi(entry.source, alreadyRefined = isAiRefined)
+                if (!rawVi.isNullOrBlank()) {
+                    val adapted = adaptEndingPunctuation(entry.source, rawVi)
+                    val formatted = TranslationPipeline.formatDisplayTranslation(adapted)
+                    if (formatted.isNotEmpty()) {
+                        add(SubtitleDisplaySegment(text = formatted, isSettled = isSettled))
+                    }
+                } else if (!isSettled) {
+                    // Giữ rào chặn thứ tự khi câu đang chờ AI trực tiếp (chế độ 100% AI, chưa có bản ML Kit)
+                    add(SubtitleDisplaySegment(text = "", isSettled = false))
+                }
+            }
+            if (!draftSource.isNullOrBlank()) {
+                val draftKey = normalizeCacheKey(draftSource)
+                val cached = liveCaptionLineCache.get(draftKey)
+                val rawDraftVi = cached?.translation ?: draftLineCache.get(draftKey)
+                if (!rawDraftVi.isNullOrBlank()) {
+                    val adapted = adaptEndingPunctuation(draftSource, rawDraftVi)
+                    val formatted = TranslationPipeline.formatDisplayTranslation(adapted)
+                    if (formatted.isNotEmpty()) {
+                        add(SubtitleDisplaySegment(text = formatted, isSettled = false))
+                    }
+                }
             }
         }
-        if (translatedList.isNotEmpty()) {
-            val finalVietnamese = translatedList.joinToString("\n")
-            val lastLine = lines.last()
-            val lastLineKey = normalizeCacheKey(lastLine)
-            val hasDraftLastLine = !isCompleteSentence(lastLine, lines.lastIndex, lines.size, lang) &&
-                liveCaptionLineCache.get(lastLineKey) == null
+
+        if (displaySegments.isNotEmpty()) {
+            val finalVietnamese = TranslationPipeline.joinRollingTranscript(displaySegments.map { it.text })
+            val hasDraftLastLine = !draftSource.isNullOrBlank() &&
+                liveCaptionLineCache.get(normalizeCacheKey(draftSource)) == null
 
             overlayDisplayMutex.withLock {
                 if (
                     isLiveCaptionActive() &&
-                    latestCaptionLines.isNotEmpty() &&
-                    (finalVietnamese != lastDisplayedVietnamese || hasDraftLastLine != lastDisplayedHasDraft)
+                    renderEpoch == historyEpoch.get() &&
+                    (displaySegments != lastDisplayedSegments || hasDraftLastLine != lastDisplayedHasDraft)
                 ) {
-                    lastDisplayedVietnamese = finalVietnamese
+                    lastDisplayedSegments = displaySegments
                     lastDisplayedHasDraft = hasDraftLastLine
                     translationPipeline.updateDirectSubtitle(
                         finalVietnamese,
                         hasDraftLastLine = hasDraftLastLine,
-                        reason = "LIVE_CAPTION_RENDER"
+                        reason = "LIVE_CAPTION_RENDER",
+                        segments = displaySegments
                     )
                 }
             }
@@ -553,7 +996,7 @@ class LiveCaptionCoordinator internal constructor(
         deferOverlayRefresh: AtomicBoolean? = null
     ): Job? {
         val lang = translationPipeline.currentSourceLanguage
-        if (!isCompleteSentence(line, index, totalLines, lang)) return null
+        if (!isCompleteSentence(line, index, totalLines)) return null
         val minUnits = if (lang.usesSpaceSeparatedWords) 2 else 3
         if (countUnits(line, lang) < minUnits) return null
 
@@ -573,19 +1016,34 @@ class LiveCaptionCoordinator internal constructor(
                 if (googleResult != null && gen == languageGeneration.get()) {
                     // Không ghi đè nếu Gemini AI đã tinh chỉnh xong câu này trước đó
                     if (liveCaptionLineCache.get(key)?.isAiRefined != true) {
-                        liveCaptionLineCache.put(key, CachedLine(googleResult, isHighQuality = true))
+                        val settled = !translationPipeline.willSentenceAwaitAi(line, alreadyRefined = false)
+                        liveCaptionLineCache.put(
+                            key,
+                            CachedLine(googleResult, isHighQuality = true, isSettled = settled)
+                        )
                     }
                     LiveCaptionLogger.logTranslateResult(
                         line, googleResult, duration, isCached = true, engine = "GOOGLE_HTTP"
                     )
                     recordDialogueAndMaybeEnqueueAi(line, key, googleResult)
-                    val currentLines = latestCaptionLines
+                    val hasMatchingEntry = historyStateMutex.withLock {
+                        var matched = false
+                        committedHistory = committedHistory.map { entry ->
+                            if (entry.key == key && !entry.isAiRefined) {
+                                matched = true
+                                entry.copy(translation = adaptEndingPunctuation(entry.source, googleResult))
+                            } else {
+                                entry
+                            }
+                        }
+                        matched
+                    }
                     if (
                         deferOverlayRefresh?.get() != true &&
                         isLiveCaptionActive() &&
-                        currentLines.any { normalizeCacheKey(it) == key }
+                        hasMatchingEntry
                     ) {
-                        refreshOverlay(currentLines)
+                        refreshOverlay()
                     }
                 }
             } catch (e: CancellationException) {
@@ -624,14 +1082,17 @@ class LiveCaptionCoordinator internal constructor(
         liveCaptionAutoClearJob?.cancel()
         liveCaptionTranslationJob?.cancel()
         translationPipeline.cancelAiBatchTimer()
-        latestCaptionLines = emptyList()
+        historyEpoch.incrementAndGet()
         lastDraftSourceLine = ""
         firstPendingDraftTimeMs = 0L
         scope.launch {
+            translationPipeline.updateAiActiveDraft(null)
+            if (!isLiveCaptionActive()) {
+                clearHistoryStateLockedAndBumpEpoch()
+            }
             overlayDisplayMutex.withLock {
                 if (!isLiveCaptionActive()) {
-                    latestCaptionLines = emptyList()
-                    lastDisplayedVietnamese = ""
+                    lastDisplayedSegments = emptyList()
                     lastDisplayedHasDraft = false
                 }
             }
@@ -640,6 +1101,7 @@ class LiveCaptionCoordinator internal constructor(
 
     fun clearLanguageState() {
         languageGeneration.incrementAndGet()
+        historyEpoch.incrementAndGet()
         liveCaptionTranslationJob?.cancel()
         liveCaptionLineCache.evictAll()
         draftLineCache.evictAll()
@@ -648,9 +1110,10 @@ class LiveCaptionCoordinator internal constructor(
         lastDraftSourceLine = ""
         firstPendingDraftTimeMs = 0L
         scope.launch {
+            clearHistoryStateLockedAndBumpEpoch()
             translationPipeline.clearAiHistory()
             overlayDisplayMutex.withLock {
-                lastDisplayedVietnamese = ""
+                lastDisplayedSegments = emptyList()
                 lastDisplayedHasDraft = false
             }
         }

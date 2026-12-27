@@ -1,5 +1,6 @@
 package com.example.aitranslator.translation
 
+import android.app.ActivityManager
 import android.content.Context
 import android.os.Process
 import android.util.Log
@@ -32,6 +33,13 @@ interface LocalLlmEngineAdapter {
 
     fun cancelActiveGeneration() {}
 
+    fun canReuseConversation(
+        systemInstruction: String,
+        estimatedNextTurnTokens: Int = LiteRtLmEngineAdapter.DEFAULT_NEXT_TURN_TOKEN_ESTIMATE
+    ): Boolean = false
+
+    fun resetConversationCache() {}
+
     suspend fun ensureLoaded(
         modelPath: String,
         preferredBackend: LocalLlmBackendPreference
@@ -44,6 +52,24 @@ interface LocalLlmEngineAdapter {
         timeoutMs: Long
     ): String
 
+    suspend fun generateStreaming(
+        systemInstruction: String,
+        userPrompt: String,
+        maxOutputTokens: Int,
+        timeoutMs: Long,
+        reuseExistingConversation: Boolean = false,
+        keepConversationAlive: Boolean = false,
+        fallbackFullUserPrompt: String? = null,
+        onTextDelta: (suspend (String) -> Unit)? = null
+    ): String {
+        val effectivePrompt = if (reuseExistingConversation) userPrompt else (fallbackFullUserPrompt ?: userPrompt)
+        val raw = generate(systemInstruction, effectivePrompt, maxOutputTokens, timeoutMs)
+        if (onTextDelta != null && raw.isNotEmpty()) {
+            onTextDelta(raw)
+        }
+        return raw
+    }
+
     suspend fun unload()
 
     fun close()
@@ -52,12 +78,53 @@ interface LocalLlmEngineAdapter {
 class LiteRtLmEngineAdapter(context: Context) : LocalLlmEngineAdapter {
     companion object {
         private const val TAG = "AITranslator"
-        private const val ENGINE_MAX_NUM_TOKENS = 1024
+        private const val ENGINE_MAX_NUM_TOKENS_DEFAULT = 1024
+        private const val ENGINE_MAX_NUM_TOKENS_HIGH_RAM = 2048
+        private const val HIGH_RAM_THRESHOLD_BYTES = 7L * 1024L * 1024L * 1024L
+        private const val MAX_CACHED_TURNS = 6
+        private const val KV_CACHE_HEADROOM_PERCENT = 78
+        internal const val DEFAULT_NEXT_TURN_TOKEN_ESTIMATE = 160
+        private const val TURN_OVERHEAD_TOKENS = 32
         private const val SAMPLER_TOP_K = 20
         private const val SAMPLER_TOP_P = 0.9
         private const val SAMPLER_TEMPERATURE = 0.2
+
+        internal fun estimateTokenCount(text: String): Int =
+            ((text.length + 2) / 3).coerceAtLeast(1)
+
+        internal fun estimateTurnTokens(userPrompt: String, maxOutputTokens: Int): Int =
+            estimateTokenCount(userPrompt) + maxOutputTokens + TURN_OVERHEAD_TOKENS
+
+        internal fun hasKvCacheBudget(
+            cachedEstimatedTokens: Int,
+            nextTurnTokens: Int,
+            maxNumTokens: Int
+        ): Boolean {
+            val budgetLimit = (maxNumTokens * KV_CACHE_HEADROOM_PERCENT) / 100
+            return cachedEstimatedTokens + nextTurnTokens < budgetLimit
+        }
+
+        private fun resolveMaxNumTokens(context: Context): Int {
+            return try {
+                val am = context.applicationContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+                val memInfo = ActivityManager.MemoryInfo()
+                if (am != null) {
+                    am.getMemoryInfo(memInfo)
+                    if (memInfo.totalMem >= HIGH_RAM_THRESHOLD_BYTES) {
+                        ENGINE_MAX_NUM_TOKENS_HIGH_RAM
+                    } else {
+                        ENGINE_MAX_NUM_TOKENS_DEFAULT
+                    }
+                } else {
+                    ENGINE_MAX_NUM_TOKENS_DEFAULT
+                }
+            } catch (_: Exception) {
+                ENGINE_MAX_NUM_TOKENS_DEFAULT
+            }
+        }
     }
 
+    private val engineMaxNumTokens: Int = resolveMaxNumTokens(context)
     private val cacheDirPath: String = File(context.applicationContext.cacheDir, "litertlm").apply {
         mkdirs()
     }.absolutePath
@@ -77,7 +144,45 @@ class LiteRtLmEngineAdapter(context: Context) : LocalLlmEngineAdapter {
     private var activeBackendName: String? = null
     private var activeConversation: Conversation? = null
 
+    @Volatile
+    private var cachedConversation: Conversation? = null
+
+    @Volatile
+    private var cachedSystemInstruction: String? = null
+
+    @Volatile
+    private var cachedTurnCount: Int = 0
+
+    @Volatile
+    private var cachedEstimatedTokens: Int = 0
+
     override fun isDeviceSupported(): Boolean = Process.is64Bit()
+
+    override fun canReuseConversation(
+        systemInstruction: String,
+        estimatedNextTurnTokens: Int
+    ): Boolean {
+        val conv = cachedConversation ?: return false
+        if (closed.get() || !conv.isAlive) return false
+        if (cachedSystemInstruction != systemInstruction) return false
+        if (cachedTurnCount >= MAX_CACHED_TURNS) return false
+        return hasKvCacheBudget(
+            cachedEstimatedTokens = cachedEstimatedTokens,
+            nextTurnTokens = estimatedNextTurnTokens,
+            maxNumTokens = engineMaxNumTokens
+        )
+    }
+
+    override fun resetConversationCache() {
+        if (closed.get()) return
+        try {
+            executor.execute {
+                if (!inFlightGeneration.get()) {
+                    closeCachedConversationOnOwnerThread()
+                }
+            }
+        } catch (_: Exception) {}
+    }
 
     override fun cancelActiveGeneration() {
         synchronized(conversationLock) {
@@ -151,45 +256,128 @@ class LiteRtLmEngineAdapter(context: Context) : LocalLlmEngineAdapter {
         userPrompt: String,
         maxOutputTokens: Int,
         timeoutMs: Long
+    ): String = generateStreaming(
+        systemInstruction = systemInstruction,
+        userPrompt = userPrompt,
+        maxOutputTokens = maxOutputTokens,
+        timeoutMs = timeoutMs,
+        reuseExistingConversation = false,
+        keepConversationAlive = false,
+        onTextDelta = null
+    )
+
+    override suspend fun generateStreaming(
+        systemInstruction: String,
+        userPrompt: String,
+        maxOutputTokens: Int,
+        timeoutMs: Long,
+        reuseExistingConversation: Boolean,
+        keepConversationAlive: Boolean,
+        fallbackFullUserPrompt: String?,
+        onTextDelta: (suspend (String) -> Unit)?
     ): String {
         if (closed.get()) throw CancellationException("LiteRtLmEngineAdapter is already closed")
         return engineMutex.withLock {
             withContext(dispatcher) {
                 if (closed.get()) throw CancellationException("LiteRtLmEngineAdapter is closed")
                 val activeEngine = checkNotNull(engine) { "LiteRT-LM engine chưa được nạp" }
-                val config = ConversationConfig(
-                    systemInstruction = Contents.of(systemInstruction),
-                    samplerConfig = SamplerConfig(
-                        topK = SAMPLER_TOP_K,
-                        topP = SAMPLER_TOP_P,
-                        temperature = SAMPLER_TEMPERATURE
-                    ),
-                    maxOutputToken = maxOutputTokens,
-                    thinkingConfig = ThinkingConfig(
-                        enableThinking = false,
-                        thinkingTokenBudget = 0
-                    )
-                )
 
-                val conversation = activeEngine.createConversation(config)
+                val estimatedTurnTokens = estimateTurnTokens(userPrompt, maxOutputTokens)
+                val existingCached = cachedConversation
+                val reusingCached = reuseExistingConversation &&
+                    existingCached != null &&
+                    existingCached.isAlive &&
+                    cachedSystemInstruction == systemInstruction &&
+                    cachedTurnCount < MAX_CACHED_TURNS &&
+                    hasKvCacheBudget(
+                        cachedEstimatedTokens = cachedEstimatedTokens,
+                        nextTurnTokens = estimatedTurnTokens,
+                        maxNumTokens = engineMaxNumTokens
+                    )
+
+                // Nếu không thể tái sử dụng KV-cache (vd sát trần token), tự fallback về prompt đầy đủ (MOVIE NOTE + CONTEXT)
+                val effectiveUserPrompt = if (reusingCached) {
+                    userPrompt
+                } else {
+                    fallbackFullUserPrompt ?: userPrompt
+                }
+
+                val conversation = if (reusingCached) {
+                    existingCached
+                } else {
+                    if (keepConversationAlive) {
+                        closeCachedConversationOnOwnerThread()
+                    }
+                    val config = ConversationConfig(
+                        systemInstruction = Contents.of(systemInstruction),
+                        samplerConfig = SamplerConfig(
+                            topK = SAMPLER_TOP_K,
+                            topP = SAMPLER_TOP_P,
+                            temperature = SAMPLER_TEMPERATURE
+                        ),
+                        maxOutputToken = maxOutputTokens,
+                        thinkingConfig = ThinkingConfig(
+                            enableThinking = false,
+                            thinkingTokenBudget = 0
+                        )
+                    )
+                    activeEngine.createConversation(config)
+                }
+
                 inFlightGeneration.set(true)
                 synchronized(conversationLock) {
                     activeConversation = conversation
                 }
                 val sb = StringBuilder()
+                var succeeded = false
                 try {
                     withTimeout(timeoutMs) {
-                        conversation.sendMessageStream(userPrompt).collect { chunk ->
-                            sb.append(chunk.toString())
+                        conversation.sendMessageStream(effectiveUserPrompt).collect { chunk ->
+                            val delta = chunk.toString()
+                            if (delta.isNotEmpty()) {
+                                sb.append(delta)
+                                onTextDelta?.invoke(delta)
+                            }
                         }
                     }
+                    succeeded = true
                     sb.toString()
                 } catch (e: CancellationException) {
                     cancelActiveGeneration()
                     throw e
                 } finally {
                     withContext(NonCancellable) {
-                        closeConversationSafely(conversation)
+                        val canKeepWarm = succeeded &&
+                            keepConversationAlive &&
+                            !closed.get() &&
+                            conversation.isAlive
+                        if (canKeepWarm) {
+                            synchronized(conversationLock) {
+                                if (activeConversation === conversation) {
+                                    activeConversation = null
+                                }
+                            }
+                            cachedConversation = conversation
+                            cachedSystemInstruction = systemInstruction
+                            if (reusingCached) {
+                                cachedTurnCount += 1
+                                cachedEstimatedTokens += estimateTokenCount(effectiveUserPrompt) + estimateTokenCount(sb.toString()) + 24
+                            } else {
+                                cachedTurnCount = 1
+                                cachedEstimatedTokens =
+                                    estimateTokenCount(systemInstruction) +
+                                        estimateTokenCount(effectiveUserPrompt) +
+                                        estimateTokenCount(sb.toString()) + 64
+                            }
+                        } else {
+                            if (cachedConversation === conversation) {
+                                cachedConversation = null
+                                cachedSystemInstruction = null
+                                cachedTurnCount = 0
+                                cachedEstimatedTokens = 0
+                            }
+                            closeConversationSafely(conversation)
+                        }
                         inFlightGeneration.set(false)
                         if (closed.get()) {
                             releaseEngineOnOwnerThread()
@@ -232,12 +420,23 @@ class LiteRtLmEngineAdapter(context: Context) : LocalLlmEngineAdapter {
         val config = EngineConfig(
             modelPath = modelPath,
             backend = backend,
-            maxNumTokens = ENGINE_MAX_NUM_TOKENS,
+            maxNumTokens = engineMaxNumTokens,
             cacheDir = cacheDirPath
         )
         val candidate = Engine(config)
         candidate.initialize()
         return candidate
+    }
+
+    private fun closeCachedConversationOnOwnerThread() {
+        val cached = cachedConversation
+        cachedConversation = null
+        cachedSystemInstruction = null
+        cachedTurnCount = 0
+        cachedEstimatedTokens = 0
+        if (cached != null) {
+            closeConversationSafely(cached)
+        }
     }
 
     private fun closeConversationSafely(conversation: Conversation) {
@@ -256,6 +455,7 @@ class LiteRtLmEngineAdapter(context: Context) : LocalLlmEngineAdapter {
     }
 
     private fun releaseEngineOnOwnerThread() {
+        closeCachedConversationOnOwnerThread()
         synchronized(conversationLock) {
             val conv = activeConversation
             activeConversation = null

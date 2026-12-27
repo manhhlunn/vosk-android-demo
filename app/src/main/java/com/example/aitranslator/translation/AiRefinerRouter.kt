@@ -14,12 +14,15 @@ class AiRefinerRouter(
 ) : DialogueRefiner {
     companion object {
         internal val LOCAL_BATCH_CONFIG = AiBatchConfig(
-            minBatchWaitMs = 150L,
+            minBatchWaitMs = SettingsRepository.DEFAULT_LOCAL_IDLE_FLUSH_MS,
             fastBatchWaitMs = 50L,
-            batchSize = 2,
-            contextWindow = 6
+            batchSize = SettingsRepository.DEFAULT_LOCAL_BATCH_SIZE,
+            contextWindow = LOCAL_CONTEXT_WINDOW,
+            triggerSentences = SettingsRepository.DEFAULT_LOCAL_BATCH_SIZE,
+            triggerWords = SettingsRepository.DEFAULT_LOCAL_TRIGGER_WORDS,
+            countActiveDraftTowardsWords = SettingsRepository.DEFAULT_LOCAL_COUNT_DRAFT
         )
-        private const val GEMINI_BATCH_SIZE = 4
+        private const val LOCAL_CONTEXT_WINDOW = 6
         private const val GEMINI_CONTEXT_WINDOW = 8
         private const val GEMINI_TRANSIENT_BACKOFF_MS = 45_000L
     }
@@ -64,15 +67,29 @@ class AiRefinerRouter(
     }
 
     fun effectiveBatchConfig(): AiBatchConfig {
+        val settings = SettingsRepository.settings.value
         if (shouldPreferLocalNow()) {
-            return LOCAL_BATCH_CONFIG
+            val localBatchSize = settings.localBatchSize.coerceIn(1, 4)
+            val localIdleMs = settings.localIdleFlushMs.coerceIn(50L, 1_500L)
+            return AiBatchConfig(
+                minBatchWaitMs = localIdleMs,
+                fastBatchWaitMs = minOf(50L, localIdleMs),
+                batchSize = localBatchSize,
+                contextWindow = LOCAL_CONTEXT_WINDOW,
+                triggerSentences = localBatchSize,
+                triggerWords = settings.localTriggerWords.coerceIn(6, 24),
+                countActiveDraftTowardsWords = settings.localCountDraftTowardsWords
+            )
         }
-        val profile = SettingsRepository.settings.value.aiSpeedProfile
+        val geminiBatchSize = settings.geminiBatchSize.coerceIn(2, 6)
         return AiBatchConfig(
-            minBatchWaitMs = profile.minBatchWaitMs,
-            fastBatchWaitMs = profile.fastBatchWaitMs,
-            batchSize = GEMINI_BATCH_SIZE,
-            contextWindow = GEMINI_CONTEXT_WINDOW
+            minBatchWaitMs = settings.geminiIdleFlushMs.coerceIn(500L, 3_000L),
+            fastBatchWaitMs = 0L,
+            batchSize = geminiBatchSize,
+            contextWindow = GEMINI_CONTEXT_WINDOW,
+            triggerSentences = null,
+            triggerWords = settings.geminiTriggerWords.coerceIn(6, 30),
+            countActiveDraftTowardsWords = settings.geminiCountDraftTowardsWords
         )
     }
 
@@ -87,7 +104,8 @@ class AiRefinerRouter(
     override suspend fun refineDialogueBatch(
         context: List<AiContextPair>,
         targets: List<AiTargetItem>,
-        sourceLanguage: SourceLanguage
+        sourceLanguage: SourceLanguage,
+        onPartialResult: (suspend (id: Int, translated: String, engineTag: String) -> Unit)?
     ): AiRefineResult {
         if (targets.isEmpty()) return AiRefineResult.Skipped
         val settings = SettingsRepository.settings.value
@@ -98,7 +116,7 @@ class AiRefinerRouter(
 
         return when (settings.aiProviderMode) {
             AiProviderMode.GEMINI_ONLY -> {
-                val res = geminiRefiner.refineDialogueBatch(context, targets, sourceLanguage)
+                val res = geminiRefiner.refineDialogueBatch(context, targets, sourceLanguage, onPartialResult)
                 if (res is AiRefineResult.Success) {
                     _activeBackend.value = ActiveAiBackend.GEMINI
                 }
@@ -116,18 +134,14 @@ class AiRefinerRouter(
                     _activeBackend.value = ActiveAiBackend.NONE
                     AiRefineResult.Skipped
                 } else {
-                    runLocal(local, context, targets, sourceLanguage, isFallback = false)
+                    runLocal(local, context, targets, sourceLanguage, isFallback = false, onPartialResult = onPartialResult)
                 }
             }
 
             AiProviderMode.AUTO -> {
                 val readyLocal = localRefiner?.takeIf { it.hasReadyModelFile() }
                 if (isGeminiEligibleInAuto()) {
-                    // Nếu Gemini chỉ đang chờ nhịp pacing giữa 2 lượt (key vẫn khỏe) -> không tự nạp 2.4GB Local
-                    if (geminiRefiner.isInPacingCooldownOnly()) {
-                        return AiRefineResult.RateLimited
-                    }
-                    val geminiRes = geminiRefiner.refineDialogueBatch(context, targets, sourceLanguage)
+                    val geminiRes = geminiRefiner.refineDialogueBatch(context, targets, sourceLanguage, onPartialResult)
                     if (geminiRes is AiRefineResult.Success) {
                         geminiTransientBackoffUntil = 0L
                         _activeBackend.value = ActiveAiBackend.GEMINI
@@ -137,16 +151,21 @@ class AiRefinerRouter(
                         if (geminiRes == AiRefineResult.TransientFailure) {
                             geminiTransientBackoffUntil = clockMs() + GEMINI_TRANSIENT_BACKOFF_MS
                         }
-                        return runLocal(readyLocal, context, targets, sourceLanguage, isFallback = true)
+                        return runLocal(readyLocal, context, targets, sourceLanguage, isFallback = true, onPartialResult = onPartialResult)
                     }
                     geminiRes
                 } else if (readyLocal != null) {
-                    runLocal(readyLocal, context, targets, sourceLanguage, isFallback = true)
+                    runLocal(readyLocal, context, targets, sourceLanguage, isFallback = true, onPartialResult = onPartialResult)
                 } else {
-                    geminiRefiner.refineDialogueBatch(context, targets, sourceLanguage)
+                    geminiRefiner.refineDialogueBatch(context, targets, sourceLanguage, onPartialResult)
                 }
             }
         }
+    }
+
+    override fun resetSession() {
+        geminiRefiner.resetSession()
+        localRefiner?.resetSession()
     }
 
     suspend fun warmUpLocalIfNeeded() {
@@ -177,12 +196,13 @@ class AiRefinerRouter(
         context: List<AiContextPair>,
         targets: List<AiTargetItem>,
         sourceLanguage: SourceLanguage,
-        isFallback: Boolean
+        isFallback: Boolean,
+        onPartialResult: (suspend (id: Int, translated: String, engineTag: String) -> Unit)?
     ): AiRefineResult {
         if (local.runtimeStatus.value !is LocalLlmRuntimeStatus.Ready) {
             _activeBackend.value = ActiveAiBackend.LOCAL_LOADING
         }
-        val res = local.refineDialogueBatch(context, targets, sourceLanguage)
+        val res = local.refineDialogueBatch(context, targets, sourceLanguage, onPartialResult)
         when (res) {
             is AiRefineResult.Success -> {
                 _activeBackend.value = if (isFallback) {

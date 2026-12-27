@@ -286,6 +286,9 @@ class OverlayWindowController(
                 val mode by activeModeFlow.collectAsState()
                 val modelStatus by translationPipeline.modelStatus.collectAsState()
                 val activeAiBackend by translationPipeline.activeAiBackend.collectAsState()
+                val isAiRefineAvailable = androidx.compose.runtime.remember(settings, activeAiBackend) {
+                    translationPipeline.isAiRefineAvailable()
+                }
                 val pinned by isLiveCaptionPinned.collectAsState()
                 val touchLocked by isTouchLocked.collectAsState()
                 val ocrPaused by isOcrPaused.collectAsState()
@@ -299,6 +302,7 @@ class OverlayWindowController(
                     currentMode = mode,
                     modelStatus = modelStatus,
                     activeAiBackend = activeAiBackend,
+                    isAiRefineAvailable = isAiRefineAvailable,
                     isLiveCaptionPinned = pinned,
                     isTouchLocked = touchLocked,
                     isOcrPaused = ocrPaused,
