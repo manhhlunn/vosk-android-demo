@@ -470,4 +470,56 @@ class GeminiMultiKeyAndQuotaTest {
             GeminiRefiner.readTimeoutSecondsFor("gemini-3-flash-preview")
         )
     }
+
+    @Test
+    fun `GeminiRefiner resetSession clears cached 404 model unavailability`() = runTest {
+        val key1 = "AIzaReset404Key01"
+        SettingsRepository.resetForTest(
+            SubtitleSettings(
+                aiRefineEnabled = true,
+                geminiApiKey = key1,
+                geminiApiKeys = listOf(key1),
+                geminiModel = "gemini-3.5-flash-lite"
+            ),
+            quotaDate = "2026-12-27"
+        )
+        var return404 = true
+        val triedModels = mutableListOf<String>()
+        val refiner = GeminiRefiner(
+            executeHttpOverride = { _, modelId, _ ->
+                triedModels.add(modelId)
+                if (modelId == "gemini-3.5-flash-lite" && return404) {
+                    GeminiHttpResponse(404, """{"error":{"message":"Not found"}}""", null)
+                } else {
+                    GeminiHttpResponse(
+                        200,
+                        """{"candidates":[{"content":{"parts":[{"text":"[0] Đi thôi!"}]}}]}""",
+                        null
+                    )
+                }
+            }
+        )
+
+        val first = refiner.refineDialogueBatch(
+            context = emptyList(),
+            targets = listOf(AiTargetItem(0, "Let's go!", "")),
+            sourceLanguage = SourceLanguage.ENGLISH
+        )
+        assertTrue(first is AiRefineResult.Success)
+        assertEquals(listOf("gemini-3.5-flash-lite", "gemini-3.1-flash-lite"), triedModels)
+
+        // Sau resetSession (vd người dùng đổi/thêm key mới) -> gemini-3.5-flash-lite được thử lại
+        return404 = false
+        SettingsRepository.update(persist = false) { it.copy(geminiModel = "gemini-3.5-flash-lite") }
+        refiner.resetSession()
+        triedModels.clear()
+
+        val second = refiner.refineDialogueBatch(
+            context = emptyList(),
+            targets = listOf(AiTargetItem(0, "Let's go!", "")),
+            sourceLanguage = SourceLanguage.ENGLISH
+        )
+        assertTrue(second is AiRefineResult.Success)
+        assertEquals(listOf("gemini-3.5-flash-lite"), triedModels)
+    }
 }

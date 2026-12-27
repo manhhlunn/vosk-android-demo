@@ -55,11 +55,14 @@ internal class OverlayNotificationHelper(private val context: Context) {
         )
 
         val lockStatusText = if (isTouchLocked) " · Đang khóa xuyên chạm" else ""
+        val contentText = if (mode == TranslationMode.LIVE_TRANSLATE) {
+            "Đang dịch Live (Tự nhận diện → Việt)$lockStatusText"
+        } else {
+            "Đang dịch (${SettingsRepository.settings.value.sourceLanguage.displayName} → Việt)$lockStatusText"
+        }
         val builder = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setContentTitle("AI Translator (${mode.code})")
-            .setContentText(
-                "Đang dịch (${SettingsRepository.settings.value.sourceLanguage.displayName} → Việt)$lockStatusText"
-            )
+            .setContentTitle("AI Translator (${mode.displayName})")
+            .setContentText(contentText)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .addAction(android.R.drawable.ic_delete, "Dừng", stopPendingIntent)
             .addAction(

@@ -274,7 +274,7 @@ class LiveCaptionAccessibilityService : AccessibilityService() {
                 }
             }
 
-            if (collectedLines.isEmpty() && event?.packageName == PACKAGE_GOOGLE_AS) {
+            if (!foundGoogleAsWindow && collectedLines.isEmpty() && event?.packageName == PACKAGE_GOOGLE_AS) {
                 foundGoogleAsWindow = true
                 var curr: AccessibilityNodeInfo? = event.source
                 while (curr?.parent != null) {

@@ -50,6 +50,7 @@ import com.example.aitranslator.settings.AiProviderMode
 import com.example.aitranslator.settings.MovieGenre
 import com.example.aitranslator.settings.SettingsRepository
 import com.example.aitranslator.settings.SubtitleSettings
+import com.example.aitranslator.settings.TranslationMode
 import kotlin.math.roundToInt
 import com.example.aitranslator.translation.AiDialogueBatcher
 import com.example.aitranslator.translation.GeminiKeyProbeStatus
@@ -100,7 +101,9 @@ internal fun AiMovieTab(
         localModelManager.resolveActiveModelFile(settings) != null
     }
     val providerMode = settings.aiProviderMode
+    val isLiveTranslateMode = settings.translationMode == TranslationMode.LIVE_TRANSLATE
     val showGeminiControls = providerMode == AiProviderMode.GEMINI_ONLY || providerMode == AiProviderMode.AUTO
+    val showStandaloneLiveTranslateKeyCard = isLiveTranslateMode && (!settings.aiRefineEnabled || !showGeminiControls)
     val showLocalControls = providerMode == AiProviderMode.LOCAL_ONLY || providerMode == AiProviderMode.AUTO
     val selectableGeminiModels = remember(settings.cachedGeminiModels, settings.geminiModel) {
         (listOf(settings.geminiModel) + settings.cachedGeminiModels)
@@ -204,19 +207,49 @@ internal fun AiMovieTab(
                     color = Color.Gray,
                     modifier = Modifier.fillMaxWidth()
                 )
+            }
+        }
 
-                Spacer(modifier = Modifier.height(8.dp))
-
-                OutlinedTextField(
-                    value = settings.movieContextNote,
-                    onValueChange = { value ->
-                        SettingsRepository.update { it.copy(movieContextNote = value.take(160)) }
-                    },
-                    label = { Text("Ghi chú phim / xưng hô (tùy chọn)") },
-                    placeholder = { Text("VD: Phim Breaking Bad - Walter & Jesse xưng ông/cậu") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
+        if (showStandaloneLiveTranslateKeyCard) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, Color(0xFFE0E0E0)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp)
+                ) {
+                    SectionTitle("Gemini API Key (Live Translate)")
+                    GeminiApiKeysSection(
+                        settings = settings,
+                        apiKeys = apiKeys,
+                        newApiKeyInput = newApiKeyInput,
+                        showNewApiKey = showNewApiKey,
+                        keyActionNotice = keyActionNotice,
+                        isCheckingQuota = isCheckingQuota,
+                        quotaCheckSummary = quotaCheckSummary,
+                        quotaReportsByFingerprint = quotaReportsByFingerprint,
+                        onNewApiKeyInputChange = {
+                            newApiKeyInput = it
+                            keyActionNotice = null
+                        },
+                        onToggleShowNewApiKey = { showNewApiKey = !showNewApiKey },
+                        onAddApiKey = {
+                            val added = SettingsRepository.addGeminiApiKey(newApiKeyInput)
+                            if (added) {
+                                newApiKeyInput = ""
+                                keyActionNotice = "Đã thêm API Key vào danh sách."
+                            } else {
+                                keyActionNotice = "Key đã tồn tại hoặc không hợp lệ."
+                            }
+                        },
+                        onCheckQuota = onCheckQuota,
+                        onOpenAiStudioRateLimits = onOpenAiStudioRateLimits
+                    )
+                }
             }
         }
 
@@ -471,147 +504,32 @@ internal fun AiMovieTab(
 
                     Spacer(modifier = Modifier.height(14.dp))
 
-                    Text(
-                        text = "Danh sách Gemini API Key (${apiKeys.size} key · Tự chuyển key khi 429)",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = Color.Gray,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        OutlinedTextField(
-                            value = newApiKeyInput,
-                            onValueChange = {
-                                newApiKeyInput = it
-                                keyActionNotice = null
-                            },
-                            label = { Text("Thêm Gemini API Key") },
-                            placeholder = { Text("Dán 1 hoặc nhiều key (mỗi dòng 1 key)") },
-                            maxLines = 2,
-                            visualTransformation = if (showNewApiKey) {
-                                VisualTransformation.None
+                    GeminiApiKeysSection(
+                        settings = settings,
+                        apiKeys = apiKeys,
+                        newApiKeyInput = newApiKeyInput,
+                        showNewApiKey = showNewApiKey,
+                        keyActionNotice = keyActionNotice,
+                        isCheckingQuota = isCheckingQuota,
+                        quotaCheckSummary = quotaCheckSummary,
+                        quotaReportsByFingerprint = quotaReportsByFingerprint,
+                        onNewApiKeyInputChange = {
+                            newApiKeyInput = it
+                            keyActionNotice = null
+                        },
+                        onToggleShowNewApiKey = { showNewApiKey = !showNewApiKey },
+                        onAddApiKey = {
+                            val added = SettingsRepository.addGeminiApiKey(newApiKeyInput)
+                            if (added) {
+                                newApiKeyInput = ""
+                                keyActionNotice = "Đã thêm API Key vào danh sách."
                             } else {
-                                PasswordVisualTransformation()
-                            },
-                            trailingIcon = {
-                                TextButton(onClick = { showNewApiKey = !showNewApiKey }) {
-                                    Text(if (showNewApiKey) "Ẩn" else "Hiện")
-                                }
-                            },
-                            modifier = Modifier.weight(1f)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        OutlinedButton(
-                            enabled = newApiKeyInput.isNotBlank(),
-                            onClick = {
-                                val added = SettingsRepository.addGeminiApiKey(newApiKeyInput)
-                                if (added) {
-                                    newApiKeyInput = ""
-                                    keyActionNotice = "Đã thêm API Key vào danh sách."
-                                } else {
-                                    keyActionNotice = "Key đã tồn tại hoặc không hợp lệ."
-                                }
+                                keyActionNotice = "Key đã tồn tại hoặc không hợp lệ."
                             }
-                        ) {
-                            Text("Thêm")
-                        }
-                    }
-
-                    if (keyActionNotice != null) {
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = keyActionNotice ?: "",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Color.Gray,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "Mẹo: Dùng key từ các Google Cloud Project khác nhau để tăng hạn mức thực tế.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color.Gray,
-                        modifier = Modifier.fillMaxWidth()
+                        },
+                        onCheckQuota = onCheckQuota,
+                        onOpenAiStudioRateLimits = onOpenAiStudioRateLimits
                     )
-
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    if (apiKeys.isEmpty()) {
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = Color(0xFFFFF8E1),
-                            border = BorderStroke(1.dp, Color(0xFFFFE082)),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(
-                                text = "Chưa có API Key nào. Hãy thêm ít nhất 1 key để bật AI ngữ cảnh.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Color(0xFF6D4C41),
-                                modifier = Modifier.padding(10.dp)
-                            )
-                        }
-                    } else {
-                        Column(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            apiKeys.forEachIndexed { index, key ->
-                                val fp = SettingsRepository.keyFingerprint(key)
-                                GeminiKeyItemCard(
-                                    index = index,
-                                    maskedKey = SettingsRepository.maskApiKey(key),
-                                    isPrimary = index == 0,
-                                    usedToday = settings.callsTodayForKey(key),
-                                    report = quotaReportsByFingerprint[fp],
-                                    onSetPrimary = { SettingsRepository.setPrimaryGeminiApiKey(key) },
-                                    onRemove = { SettingsRepository.removeGeminiApiKey(key) }
-                                )
-                            }
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Button(
-                            enabled = !isCheckingQuota && apiKeys.isNotEmpty(),
-                            onClick = onCheckQuota,
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text(
-                                text = if (isCheckingQuota) "Đang kiểm tra..." else "Kiểm tra hạn mức",
-                                fontSize = 13.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        OutlinedButton(
-                            onClick = onOpenAiStudioRateLimits,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
-                        ) {
-                            Text("AI Studio ↗", fontSize = 12.sp, maxLines = 1)
-                        }
-                    }
-
-                    if (quotaCheckSummary != null) {
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Text(
-                            text = quotaCheckSummary,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (quotaCheckSummary.startsWith("Lỗi")) Color(0xFFD32F2F) else Color(0xFF37474F),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
 
                     Spacer(modifier = Modifier.height(14.dp))
 
@@ -944,6 +862,154 @@ private fun ModelRecommendationBadge(rec: GeminiModelRecommendation) {
             fontSize = 10.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1
+        )
+    }
+}
+
+@Composable
+private fun GeminiApiKeysSection(
+    settings: SubtitleSettings,
+    apiKeys: List<String>,
+    newApiKeyInput: String,
+    showNewApiKey: Boolean,
+    keyActionNotice: String?,
+    isCheckingQuota: Boolean,
+    quotaCheckSummary: String?,
+    quotaReportsByFingerprint: Map<String, GeminiKeyQuotaReport>,
+    onNewApiKeyInputChange: (String) -> Unit,
+    onToggleShowNewApiKey: () -> Unit,
+    onAddApiKey: () -> Unit,
+    onCheckQuota: () -> Unit,
+    onOpenAiStudioRateLimits: () -> Unit
+) {
+    Text(
+        text = "Danh sách Gemini API Key (${apiKeys.size} key · Tự chuyển key khi 429)",
+        style = MaterialTheme.typography.labelMedium,
+        color = Color.Gray,
+        modifier = Modifier.fillMaxWidth()
+    )
+    Spacer(modifier = Modifier.height(6.dp))
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        OutlinedTextField(
+            value = newApiKeyInput,
+            onValueChange = onNewApiKeyInputChange,
+            label = { Text("Thêm Gemini API Key") },
+            placeholder = { Text("Dán 1 hoặc nhiều key (mỗi dòng 1 key)") },
+            maxLines = 2,
+            visualTransformation = if (showNewApiKey) {
+                VisualTransformation.None
+            } else {
+                PasswordVisualTransformation()
+            },
+            trailingIcon = {
+                TextButton(onClick = onToggleShowNewApiKey) {
+                    Text(if (showNewApiKey) "Ẩn" else "Hiện")
+                }
+            },
+            modifier = Modifier.weight(1f)
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        OutlinedButton(
+            enabled = newApiKeyInput.isNotBlank(),
+            onClick = onAddApiKey
+        ) {
+            Text("Thêm")
+        }
+    }
+
+    if (keyActionNotice != null) {
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = keyActionNotice,
+            style = MaterialTheme.typography.bodySmall,
+            color = Color.Gray,
+            modifier = Modifier.fillMaxWidth()
+        )
+    }
+
+    Spacer(modifier = Modifier.height(4.dp))
+    Text(
+        text = "Mẹo: Dùng key từ các Google Cloud Project khác nhau để tăng hạn mức thực tế.",
+        style = MaterialTheme.typography.bodySmall,
+        color = Color.Gray,
+        modifier = Modifier.fillMaxWidth()
+    )
+
+    Spacer(modifier = Modifier.height(8.dp))
+
+    if (apiKeys.isEmpty()) {
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = Color(0xFFFFF8E1),
+            border = BorderStroke(1.dp, Color(0xFFFFE082)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(
+                text = "Chưa có API Key nào. Hãy thêm ít nhất 1 key để dùng Gemini Cloud / Live Translate.",
+                style = MaterialTheme.typography.bodySmall,
+                color = Color(0xFF6D4C41),
+                modifier = Modifier.padding(10.dp)
+            )
+        }
+    } else {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            apiKeys.forEachIndexed { index, key ->
+                val fp = SettingsRepository.keyFingerprint(key)
+                GeminiKeyItemCard(
+                    index = index,
+                    maskedKey = SettingsRepository.maskApiKey(key),
+                    isPrimary = index == 0,
+                    usedToday = settings.callsTodayForKey(key),
+                    report = quotaReportsByFingerprint[fp],
+                    onSetPrimary = { SettingsRepository.setPrimaryGeminiApiKey(key) },
+                    onRemove = { SettingsRepository.removeGeminiApiKey(key) }
+                )
+            }
+        }
+    }
+
+    Spacer(modifier = Modifier.height(10.dp))
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Button(
+            enabled = !isCheckingQuota && apiKeys.isNotEmpty(),
+            onClick = onCheckQuota,
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+            modifier = Modifier.weight(1f)
+        ) {
+            Text(
+                text = if (isCheckingQuota) "Đang kiểm tra..." else "Kiểm tra hạn mức",
+                fontSize = 13.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        OutlinedButton(
+            onClick = onOpenAiStudioRateLimits,
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+        ) {
+            Text("AI Studio ↗", fontSize = 12.sp, maxLines = 1)
+        }
+    }
+
+    if (quotaCheckSummary != null) {
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = quotaCheckSummary,
+            style = MaterialTheme.typography.bodySmall,
+            color = if (quotaCheckSummary.startsWith("Lỗi")) Color(0xFFD32F2F) else Color(0xFF37474F),
+            modifier = Modifier.fillMaxWidth()
         )
     }
 }

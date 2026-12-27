@@ -1,5 +1,6 @@
 package com.example.aitranslator.overlay
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.res.Configuration
 import android.graphics.PixelFormat
@@ -13,17 +14,22 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.lifecycle.setViewTreeLifecycleOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.example.aitranslator.settings.LiveCaptionDisplayStyle
 import com.example.aitranslator.settings.SettingsRepository
+import com.example.aitranslator.settings.SubtitleSettings
 import com.example.aitranslator.settings.TranslationMode
+import com.example.aitranslator.translation.LiveTranslateConnectionState
 import com.example.aitranslator.translation.TranslationPipeline
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlin.math.abs
 
 class OverlayWindowController(
@@ -31,6 +37,7 @@ class OverlayWindowController(
     private val windowManager: WindowManager,
     private val translationPipeline: TranslationPipeline,
     private val activeModeFlow: StateFlow<TranslationMode>,
+    private val liveTranslateStateFlow: StateFlow<LiveTranslateConnectionState> = MutableStateFlow(LiveTranslateConnectionState.Idle),
     private val onOverlayControlStateChanged: () -> Unit,
     private val onReopenOcrSelector: () -> Unit,
     private val onToggleOcrPause: () -> Unit
@@ -173,6 +180,56 @@ class OverlayWindowController(
         }
     }
 
+    private data class OverlayVisualSnapshot(
+        val textSize: Float,
+        val bgOpacity: Float,
+        val finalColor: Long,
+        val maxSubtitleLines: Int,
+        val textOutlineEnabled: Boolean,
+        val liveCaptionDisplayStyleCode: String,
+        val subtitleDisplayModeCode: String,
+        val aiRefineEnabled: Boolean,
+        val aiProviderModeCode: String,
+        val hasGeminiKeys: Boolean,
+        val localLlmModelId: String,
+        val localLlmCustomModelPath: String
+    ) {
+        fun toDisplaySettings(): SubtitleSettings = SubtitleSettings(
+            textSize = textSize,
+            bgOpacity = bgOpacity,
+            finalColor = finalColor,
+            maxSubtitleLines = maxSubtitleLines,
+            textOutlineEnabled = textOutlineEnabled,
+            liveCaptionDisplayStyleCode = liveCaptionDisplayStyleCode,
+            subtitleDisplayModeCode = subtitleDisplayModeCode,
+            aiRefineEnabled = aiRefineEnabled,
+            aiProviderModeCode = aiProviderModeCode,
+            localLlmModelId = localLlmModelId,
+            localLlmCustomModelPath = localLlmCustomModelPath
+        )
+
+        companion object {
+            fun from(s: SubtitleSettings) = OverlayVisualSnapshot(
+                textSize = s.textSize,
+                bgOpacity = s.bgOpacity,
+                finalColor = s.finalColor,
+                maxSubtitleLines = s.maxSubtitleLines,
+                textOutlineEnabled = s.textOutlineEnabled,
+                liveCaptionDisplayStyleCode = s.liveCaptionDisplayStyleCode,
+                subtitleDisplayModeCode = s.subtitleDisplayModeCode,
+                aiRefineEnabled = s.aiRefineEnabled,
+                aiProviderModeCode = s.aiProviderModeCode,
+                hasGeminiKeys = s.effectiveGeminiApiKeys.isNotEmpty(),
+                localLlmModelId = s.localLlmModelId,
+                localLlmCustomModelPath = s.localLlmCustomModelPath
+            )
+        }
+    }
+
+    private val overlayVisualSettingsFlow = SettingsRepository.settings
+        .map { OverlayVisualSnapshot.from(it) }
+        .distinctUntilChanged()
+
     private lateinit var overlayContainer: OverlayDragContainer
     private lateinit var composeView: ComposeView
     private lateinit var overlayParams: WindowManager.LayoutParams
@@ -282,11 +339,15 @@ class OverlayWindowController(
         composeView = ComposeView(context).apply {
             setContent {
                 val subtitleState by translationPipeline.subtitle.collectAsState()
-                val settings by SettingsRepository.settings.collectAsState()
+                val visualSnapshot by overlayVisualSettingsFlow.collectAsState(
+                    initial = OverlayVisualSnapshot.from(SettingsRepository.settings.value)
+                )
+                val settings = remember(visualSnapshot) { visualSnapshot.toDisplaySettings() }
                 val mode by activeModeFlow.collectAsState()
+                val liveTranslateState by liveTranslateStateFlow.collectAsState()
                 val modelStatus by translationPipeline.modelStatus.collectAsState()
                 val activeAiBackend by translationPipeline.activeAiBackend.collectAsState()
-                val isAiRefineAvailable = androidx.compose.runtime.remember(settings, activeAiBackend) {
+                val isAiRefineAvailable = remember(visualSnapshot, activeAiBackend) {
                     translationPipeline.isAiRefineAvailable()
                 }
                 val pinned by isLiveCaptionPinned.collectAsState()
@@ -302,6 +363,7 @@ class OverlayWindowController(
                     currentMode = mode,
                     modelStatus = modelStatus,
                     activeAiBackend = activeAiBackend,
+                    liveTranslateState = liveTranslateState,
                     isAiRefineAvailable = isAiRefineAvailable,
                     isLiveCaptionPinned = pinned,
                     isTouchLocked = touchLocked,
@@ -508,7 +570,8 @@ class OverlayWindowController(
                 abs(overlayParams.width - clampedWidth) > 12
 
             if (posChanged) {
-                overlayParams.gravity = Gravity.TOP or Gravity.START
+                @SuppressLint("RtlHardcoded")
+                overlayParams.gravity = Gravity.TOP or Gravity.LEFT
                 overlayParams.x = clampedX
                 overlayParams.y = targetY
                 overlayParams.width = clampedWidth
@@ -562,7 +625,8 @@ class OverlayWindowController(
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.START
+            @SuppressLint("RtlHardcoded")
+            gravity = Gravity.TOP or Gravity.LEFT
             x = initialX
             y = initialY
         }

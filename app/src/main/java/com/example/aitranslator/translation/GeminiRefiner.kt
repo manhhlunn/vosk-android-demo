@@ -77,6 +77,7 @@ class GeminiRefiner internal constructor(
     companion object {
         private const val TAG = "AITranslator"
         private const val DAILY_429_COOLDOWN_MS = 3_600_000L
+        private const val UNAVAILABLE_MODEL_TTL_MS = 600_000L
         internal const val FAST_MODEL_READ_TIMEOUT_SECONDS = 6L
         internal const val EXTENDED_MODEL_READ_TIMEOUT_SECONDS = 15L
         private val GEMINI_LINE_REGEX = Regex("^\\s*\\[(\\d+)]\\s*(.+)$")
@@ -321,17 +322,31 @@ class GeminiRefiner internal constructor(
 
     private val keyAuthCooldownUntil = ConcurrentHashMap<String, Long>()
     private val keyModelCooldownUntil = ConcurrentHashMap<String, Long>()
-    private val unavailableModels = ConcurrentHashMap.newKeySet<String>()
+    private val unavailableModelUntil = ConcurrentHashMap<String, Long>()
     private val keyRotationCursor = AtomicInteger(0)
 
     private val callMutex = Mutex()
 
-    private fun candidateModelsFor(primaryModel: String): List<String> = listOf(
+    private fun isModelTemporarilyUnavailable(modelId: String, now: Long = System.currentTimeMillis()): Boolean {
+        val until = unavailableModelUntil[modelId] ?: return false
+        if (until <= now) {
+            unavailableModelUntil.remove(modelId, until)
+            return false
+        }
+        return true
+    }
+
+    private fun candidateModelsFor(primaryModel: String, now: Long = System.currentTimeMillis()): List<String> = listOf(
         primaryModel.trim().ifEmpty { SettingsRepository.DEFAULT_GEMINI_MODEL },
         "gemini-3.1-flash-lite",
         "gemini-flash-lite-latest",
         "gemini-3.5-flash-lite"
-    ).distinct().filterNot { it in unavailableModels }
+    ).distinct().filterNot { isModelTemporarilyUnavailable(it, now) }
+
+    override fun resetSession() {
+        unavailableModelUntil.clear()
+        keyAuthCooldownUntil.clear()
+    }
 
     private fun cooldownUntilFor(fp: String, modelId: String): Long = maxOf(
         keyAuthCooldownUntil[fp] ?: 0L,
@@ -542,7 +557,7 @@ class GeminiRefiner internal constructor(
         var sawAuthFailure = false
 
         modelLoop@ for (modelId in candidateModels) {
-            if (modelId in unavailableModels) continue@modelLoop
+            if (isModelTemporarilyUnavailable(modelId)) continue@modelLoop
 
             keyLoop@ for (apiKey in eligibleKeys) {
                 val fp = SettingsRepository.keyFingerprint(apiKey)
@@ -622,8 +637,8 @@ class GeminiRefiner internal constructor(
                                 }
                             }
                             404 -> {
-                                Log.w(TAG, "Gemini model '$modelId' không tồn tại (404), thử model fallback...")
-                                unavailableModels.add(modelId)
+                                Log.w(TAG, "Gemini model '$modelId' không tồn tại (404), tạm bỏ qua 10 phút và thử model fallback...")
+                                unavailableModelUntil[modelId] = System.currentTimeMillis() + UNAVAILABLE_MODEL_TTL_MS
                                 if (modelId == primaryModel) primaryModelNotFound = true
                                 continue@modelLoop
                             }
@@ -684,7 +699,22 @@ class GeminiRefiner internal constructor(
                                         }
                                     }
                                 } else {
-                                    parseBatchOutput(bodyStr, targets, sourceLanguage, includeTech, movieGenre)
+                                    val strictParsed = parseBatchOutput(bodyStr, targets, sourceLanguage, includeTech, movieGenre)
+                                    if (strictParsed.size >= targets.size) {
+                                        strictParsed
+                                    } else {
+                                        val fallbackParsed = LocalLlmOutputParser.parse(
+                                            rawOutput = extractCandidateText(bodyStr),
+                                            targets = targets,
+                                            sourceLanguage = sourceLanguage,
+                                            includeTechRules = includeTech,
+                                            movieGenre = movieGenre
+                                        )
+                                        LinkedHashMap<Int, String>().apply {
+                                            putAll(fallbackParsed)
+                                            putAll(strictParsed)
+                                        }
+                                    }
                                 }
                                 return@withContext if (parsed.isNotEmpty()) {
                                     AiRefineResult.Success(

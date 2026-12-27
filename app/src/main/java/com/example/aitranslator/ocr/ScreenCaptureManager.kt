@@ -12,6 +12,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
 import androidx.core.graphics.createBitmap
+import java.nio.ByteBuffer
 
 class ScreenCaptureManager(
     private val mediaProjection: MediaProjection,
@@ -20,6 +21,60 @@ class ScreenCaptureManager(
     initialDensityDpi: Int,
     private val onProjectionStopped: () -> Unit = {}
 ) {
+    companion object {
+        private const val RGBA_BYTES_PER_PIXEL = 4
+
+        /**
+         * Sao chép trực tiếp duy nhất vùng cắt [cropRect] từ RGBA [srcBuffer] vào mảng byte đích
+         * (không cấp phát hay copy Bitmap toàn màn hình), an toàn với mọi rowStride/padding dòng cuối.
+         */
+        internal fun copyCroppedRgbaRegion(
+            srcBuffer: ByteBuffer,
+            frameWidth: Int,
+            frameHeight: Int,
+            pixelStride: Int,
+            rowStride: Int,
+            cropLeft: Int,
+            cropTop: Int,
+            cropRight: Int,
+            cropBottom: Int,
+            outBytes: ByteArray
+        ): Boolean {
+            if (frameWidth <= 0 || frameHeight <= 0 || pixelStride != RGBA_BYTES_PER_PIXEL || rowStride < frameWidth * pixelStride) {
+                return false
+            }
+            val safeLeft = cropLeft.coerceIn(0, frameWidth)
+            val safeTop = cropTop.coerceIn(0, frameHeight)
+            val safeRight = cropRight.coerceIn(0, frameWidth)
+            val safeBottom = cropBottom.coerceIn(0, frameHeight)
+            val safeWidth = safeRight - safeLeft
+            val safeHeight = safeBottom - safeTop
+            if (safeWidth <= 0 || safeHeight <= 0) return false
+
+            val rowBytes = safeWidth * pixelStride
+            val requiredOutBytes = rowBytes * safeHeight
+            if (outBytes.size < requiredOutBytes) return false
+
+            val lastRowEndOffset = (safeBottom - 1) * rowStride + (safeLeft + safeWidth) * pixelStride
+            if (lastRowEndOffset > srcBuffer.limit()) return false
+
+            val dup = srcBuffer.duplicate()
+            if (safeLeft == 0 && safeWidth == frameWidth && rowStride == rowBytes) {
+                dup.position(safeTop * rowStride)
+                dup.get(outBytes, 0, requiredOutBytes)
+            } else {
+                var dstOffset = 0
+                val leftByteOffset = safeLeft * pixelStride
+                for (row in safeTop until safeBottom) {
+                    dup.position(row * rowStride + leftByteOffset)
+                    dup.get(outBytes, dstOffset, rowBytes)
+                    dstOffset += rowBytes
+                }
+            }
+            return true
+        }
+    }
+
     private val bitmapLock = Any()
     private val captureLock = Any()
 
@@ -38,7 +93,7 @@ class ScreenCaptureManager(
     private var virtualDisplay: VirtualDisplay? = null
     private var projectionCallback: MediaProjection.Callback? = null
     private var lastTime = 0L
-    private var reusableBitmap: Bitmap? = null
+    private var reusableCropBytes: ByteArray? = null
 
     private var cropRectProviderRef: (() -> Rect?)? = null
     private var canAcceptFrameRef: (() -> Boolean)? = null
@@ -84,13 +139,9 @@ class ScreenCaptureManager(
                 activeDisplay.surface = newReader.surface
                 imageReader = newReader
                 synchronized(bitmapLock) {
-                    reusableBitmap?.recycle()
-                    reusableBitmap = null
+                    reusableCropBytes = null
                 }
-                try {
-                    oldReader?.setOnImageAvailableListener(null, null)
-                    oldReader?.close()
-                } catch (_: Exception) {}
+                closeReaderSafelyOnHandler(oldReader, handler)
             } catch (e: Exception) {
                 Log.e("AITranslator", "Failed to resize VirtualDisplay", e)
                 try { newReader.close() } catch (_: Exception) {}
@@ -212,32 +263,42 @@ class ScreenCaptureManager(
                 val pixelStride = planes[0].pixelStride
                 val rowStride = planes[0].rowStride
                 if (pixelStride <= 0) return@setOnImageAvailableListener
-                val rowPadding = rowStride - pixelStride * frameWidth
-                val bitmapWidth = frameWidth + rowPadding / pixelStride
 
-                // Đồng bộ hóa truy cập reusableBitmap và cắt ảnh ngay trên luồng nền
-                // để tạo bản sao độc lập (không race với recycle hay frame tiếp theo).
+                val safeLeft = cropRect.left.coerceIn(0, frameWidth)
+                val safeTop = cropRect.top.coerceIn(0, frameHeight)
+                val safeRight = cropRect.right.coerceIn(0, frameWidth)
+                val safeBottom = cropRect.bottom.coerceIn(0, frameHeight)
+                val safeWidth = safeRight - safeLeft
+                val safeHeight = safeBottom - safeTop
+                if (safeWidth <= 0 || safeHeight <= 0) return@setOnImageAvailableListener
+
+                // Copy duy nhất vùng cắt (giảm ~85-95% RAM & băng thông so với Bitmap toàn màn hình)
                 val cropped: Bitmap? = synchronized(bitmapLock) {
                     if (isStopped) return@synchronized null
-                    var bmp = reusableBitmap
-                    if (bmp == null || bmp.isRecycled || bmp.width != bitmapWidth || bmp.height != frameHeight) {
-                        bmp?.recycle()
-                        bmp = createBitmap(bitmapWidth, frameHeight)
-                        reusableBitmap = bmp
+                    val neededBytes = safeWidth * safeHeight * RGBA_BYTES_PER_PIXEL
+                    var cropBytes = reusableCropBytes
+                    if (cropBytes == null || cropBytes.size < neededBytes) {
+                        cropBytes = ByteArray(neededBytes)
+                        reusableCropBytes = cropBytes
                     }
-                    bmp.copyPixelsFromBuffer(buffer)
-
-                    val maxW = frameWidth.coerceAtMost(bmp.width)
-                    val safeLeft = cropRect.left.coerceIn(0, maxW)
-                    val safeTop = cropRect.top.coerceIn(0, bmp.height)
-                    val safeRight = cropRect.right.coerceIn(0, maxW)
-                    val safeBottom = cropRect.bottom.coerceIn(0, bmp.height)
-                    val safeWidth = safeRight - safeLeft
-                    val safeHeight = safeBottom - safeTop
-                    if (safeWidth <= 0 || safeHeight <= 0) {
+                    val copied = copyCroppedRgbaRegion(
+                        srcBuffer = buffer,
+                        frameWidth = frameWidth,
+                        frameHeight = frameHeight,
+                        pixelStride = pixelStride,
+                        rowStride = rowStride,
+                        cropLeft = safeLeft,
+                        cropTop = safeTop,
+                        cropRight = safeRight,
+                        cropBottom = safeBottom,
+                        outBytes = cropBytes
+                    )
+                    if (!copied) {
                         null
                     } else {
-                        Bitmap.createBitmap(bmp, safeLeft, safeTop, safeWidth, safeHeight)
+                        createBitmap(safeWidth, safeHeight).also { bmp ->
+                            bmp.copyPixelsFromBuffer(ByteBuffer.wrap(cropBytes, 0, neededBytes))
+                        }
                     }
                 }
 
@@ -250,6 +311,24 @@ class ScreenCaptureManager(
                 image.close()
             }
         }, handler)
+    }
+
+    private fun closeReaderSafelyOnHandler(reader: ImageReader?, handler: Handler?) {
+        if (reader == null) return
+        val closeAction = Runnable {
+            try {
+                reader.setOnImageAvailableListener(null, null)
+                reader.close()
+            } catch (_: Exception) {}
+        }
+        val posted = try {
+            handler?.post(closeAction) == true
+        } catch (_: Exception) {
+            false
+        }
+        if (!posted) {
+            closeAction.run()
+        }
     }
 
     fun stopCapturing() {
@@ -269,20 +348,22 @@ class ScreenCaptureManager(
             } catch (_: Exception) {}
             virtualDisplay = null
 
-            try {
-                imageReader?.setOnImageAvailableListener(null, null)
-                imageReader?.close()
-            } catch (_: Exception) {}
+            val readerToClose = imageReader
             imageReader = null
+            val handler = captureHandler
+            val thread = captureThread
+            captureHandler = null
+            captureThread = null
 
             synchronized(bitmapLock) {
-                reusableBitmap?.recycle()
-                reusableBitmap = null
+                reusableCropBytes = null
             }
 
-            captureThread?.quitSafely()
-            captureThread = null
-            captureHandler = null
+            if (readerToClose != null) {
+                // Đóng ImageReader trên chính ScreenCaptureThread trước khi quitSafely để không race với acquireLatestImage()
+                closeReaderSafelyOnHandler(readerToClose, handler)
+            }
+            thread?.quitSafely()
         }
     }
 }

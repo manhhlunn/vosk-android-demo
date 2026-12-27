@@ -32,6 +32,8 @@ import com.example.aitranslator.settings.AiProviderMode
 import com.example.aitranslator.settings.SettingsRepository
 import com.example.aitranslator.settings.SourceLanguage
 import com.example.aitranslator.settings.TranslationMode
+import com.example.aitranslator.translation.GeminiLiveTranslateClient
+import com.example.aitranslator.translation.LiveTranslateConnectionState
 import com.example.aitranslator.translation.TranslationInput
 import com.example.aitranslator.translation.TranslationPipeline
 import kotlinx.coroutines.CancellationException
@@ -77,6 +79,10 @@ class SubtitleOverlayService : Service() {
     private var mediaProjection: MediaProjection? = null
     private var audioProjectionCallback: MediaProjection.Callback? = null
     private var audioManager: AudioCaptureManager? = null
+    @Volatile
+    private var liveTranslateClient: GeminiLiveTranslateClient? = null
+    private var liveTranslateStateJob: Job? = null
+    private val _liveTranslateState = MutableStateFlow<LiveTranslateConnectionState>(LiveTranslateConnectionState.Idle)
     private var screenCaptureManager: ScreenCaptureManager? = null
 
     @Volatile
@@ -84,6 +90,7 @@ class SubtitleOverlayService : Service() {
 
     @Volatile
     private var activeOcrRect: Rect? = null
+    private var lastOcrDisplayMetrics: Triple<Int, Int, Int>? = null
 
     private var pendingStopJob: Job? = null
     private var managedLiveCaptionSystemSession: Boolean = false
@@ -156,7 +163,9 @@ class SubtitleOverlayService : Service() {
         translationPipeline = TranslationPipeline(serviceScope, initialLang, applicationContext)
 
         serviceScope.launch {
-            translationPipeline.warmUpLocalAiIfNeeded()
+            if (SettingsRepository.settings.value.translationMode != TranslationMode.LIVE_TRANSLATE) {
+                translationPipeline.warmUpLocalAiIfNeeded()
+            }
         }
 
         overlayController = OverlayWindowController(
@@ -164,6 +173,7 @@ class SubtitleOverlayService : Service() {
             windowManager = windowManager,
             translationPipeline = translationPipeline,
             activeModeFlow = _activeMode,
+            liveTranslateStateFlow = _liveTranslateState,
             onOverlayControlStateChanged = { updateNotification() },
             onReopenOcrSelector = { reopenOcrRegionSelector() },
             onToggleOcrPause = { toggleOcrPause() }
@@ -222,8 +232,39 @@ class SubtitleOverlayService : Service() {
                 .collect {
                     val current = SettingsRepository.settings.value
                     translationPipeline.unloadLocalAi()
-                    if (current.aiRefineEnabled && current.aiProviderMode == AiProviderMode.LOCAL_ONLY) {
+                    if (
+                        _activeMode.value != TranslationMode.LIVE_TRANSLATE &&
+                        current.aiRefineEnabled &&
+                        current.aiProviderMode == AiProviderMode.LOCAL_ONLY
+                    ) {
                         translationPipeline.warmUpLocalAiIfNeeded()
+                    }
+                }
+        }
+
+        // Đồng bộ thể loại phim cho Live Translate khi đang chạy
+        serviceScope.launch {
+            SettingsRepository.settings
+                .map { it.movieGenreCode }
+                .distinctUntilChanged()
+                .drop(1)
+                .collect {
+                    if (_activeMode.value == TranslationMode.LIVE_TRANSLATE) {
+                        liveTranslateClient?.restartSessionForConfigChange()
+                    }
+                }
+        }
+
+        // Tự thử kết nối lại Live Translate & reset cooldown Gemini khi người dùng đổi/thêm API Key
+        serviceScope.launch {
+            SettingsRepository.settings
+                .map { it.effectiveGeminiApiKeys }
+                .distinctUntilChanged()
+                .drop(1)
+                .collect {
+                    translationPipeline.resetAiSession()
+                    if (_activeMode.value == TranslationMode.LIVE_TRANSLATE) {
+                        liveTranslateClient?.retryIfInError()
                     }
                 }
         }
@@ -287,10 +328,14 @@ class SubtitleOverlayService : Service() {
         if (_activeMode.value == TranslationMode.OCR && screenCaptureManager != null) {
             val (widthPixels, heightPixels) = screenDimensions()
             val densityDpi = resources.configuration.densityDpi
-            screenCaptureManager?.setPaused(true)
-            screenCaptureManager?.updateDisplayMetrics(widthPixels, heightPixels, densityDpi)
-            overlayController.setOcrPaused(true)
-            openOcrSelectorAndCapture()
+            val currentMetrics = Triple(widthPixels, heightPixels, densityDpi)
+            if (currentMetrics != lastOcrDisplayMetrics) {
+                lastOcrDisplayMetrics = currentMetrics
+                screenCaptureManager?.setPaused(true)
+                screenCaptureManager?.updateDisplayMetrics(widthPixels, heightPixels, densityDpi)
+                overlayController.setOcrPaused(true)
+                openOcrSelectorAndCapture()
+            }
         }
     }
 
@@ -411,10 +456,21 @@ class SubtitleOverlayService : Service() {
                     stopWithNotice("⚠️ Thu âm nội bộ yêu cầu Android 10+")
                 }
             }
+            TranslationMode.LIVE_TRANSLATE -> {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                    stopWithNotice("⚠️ Live Translate thu âm nội bộ yêu cầu Android 10+")
+                } else if (SettingsRepository.settings.value.effectiveGeminiApiKeys.isEmpty()) {
+                    stopWithNotice("⚠️ Chưa có Gemini API Key cho Live Translate")
+                } else {
+                    registerAudioProjectionCallback(acquiredProjection)
+                    startLiveTranslateSession()
+                }
+            }
             TranslationMode.OCR -> {
                 ocrManager = OcrManager(language)
                 val (widthPixels, heightPixels) = screenDimensions()
                 val densityDpi = resources.configuration.densityDpi
+                lastOcrDisplayMetrics = Triple(widthPixels, heightPixels, densityDpi)
 
                 screenCaptureManager = ScreenCaptureManager(
                     mediaProjection = acquiredProjection,
@@ -438,7 +494,8 @@ class SubtitleOverlayService : Service() {
         val cb = object : MediaProjection.Callback() {
             override fun onStop() {
                 super.onStop()
-                if (_activeMode.value == TranslationMode.AUDIO) {
+                val curMode = _activeMode.value
+                if (curMode == TranslationMode.AUDIO || curMode == TranslationMode.LIVE_TRANSLATE) {
                     stopWithNotice("⚠️ Quyền chia sẻ âm thanh đã bị dừng")
                 }
             }
@@ -525,6 +582,57 @@ class SubtitleOverlayService : Service() {
         }
     }
 
+    @RequiresApi(Build.VERSION_CODES.Q)
+    private fun startLiveTranslateSession() {
+        val mp = mediaProjection ?: return
+        stopAudioCapture()
+        stopLiveTranslateClient()
+        translationPipeline.clearSubtitleAndHistory()
+        serviceScope.launch {
+            translationPipeline.unloadLocalAi()
+        }
+
+        var createdClient: GeminiLiveTranslateClient? = null
+        val client = GeminiLiveTranslateClient(
+            scope = serviceScope,
+            onSubtitleUpdate = { state, reason ->
+                if (_activeMode.value == TranslationMode.LIVE_TRANSLATE && liveTranslateClient === createdClient) {
+                    translationPipeline.emitExternalSubtitle(state, reason)
+                }
+            }
+        )
+        createdClient = client
+        liveTranslateClient = client
+        liveTranslateStateJob = serviceScope.launch {
+            client.connectionState.collect { st ->
+                _liveTranslateState.value = st
+            }
+        }
+        client.start()
+
+        val config = AudioPlaybackCaptureConfiguration.Builder(mp)
+            .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+            .addMatchingUsage(AudioAttributes.USAGE_GAME)
+            .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+            .build()
+
+        audioManager = AudioCaptureManager(config)
+        audioManager?.startCapturing(
+            scope = serviceScope,
+            onError = { errorMsg -> stopWithNotice("⚠️ $errorMsg") }
+        ) { buffer, size ->
+            client.onAudioChunk(buffer, size)
+        }
+    }
+
+    private fun stopLiveTranslateClient() {
+        liveTranslateStateJob?.cancel()
+        liveTranslateStateJob = null
+        liveTranslateClient?.close()
+        liveTranslateClient = null
+        _liveTranslateState.value = LiveTranslateConnectionState.Idle
+    }
+
     private fun stopAudioCapture() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             audioManager?.stopCapturing()
@@ -534,12 +642,14 @@ class SubtitleOverlayService : Service() {
 
     private fun stopMediaProjectionResources() {
         stopAudioCapture()
+        stopLiveTranslateClient()
         sttManager.stop()
         screenCaptureManager?.stopCapturing()
         screenCaptureManager = null
         ocrManager?.close()
         ocrManager = null
         activeOcrRect = null
+        lastOcrDisplayMetrics = null
         audioProjectionCallback?.let { cb ->
             try {
                 mediaProjection?.unregisterCallback(cb)

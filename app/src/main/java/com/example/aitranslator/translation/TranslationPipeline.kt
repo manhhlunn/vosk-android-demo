@@ -312,13 +312,18 @@ class TranslationPipeline internal constructor(
         )
     }
 
+    private class ManagedTranslator(val translator: Translator) {
+        var inFlight: Int = 0
+        var closeRequested: Boolean = false
+    }
+
     private val translatorLock = Any()
 
     @Volatile
     var currentSourceLanguage: SourceLanguage = initialLanguage
         private set
 
-    private var mlKitTranslator: Translator? = null
+    private var managedMlKitTranslator: ManagedTranslator? = null
     private var isClosed = false
     private val languageGeneration = AtomicLong(0L)
 
@@ -362,7 +367,7 @@ class TranslationPipeline internal constructor(
 
     @Volatile
     private var pendingDirectOcrSource: String = ""
-    private val aiBatcher: AiDialogueBatcher by lazy(LazyThreadSafetyMode.NONE) {
+    private val aiBatcher: AiDialogueBatcher by lazy {
         createAiBatcher()
     }
 
@@ -616,6 +621,7 @@ class TranslationPipeline internal constructor(
 
     private val draftTranslationId = AtomicInteger(0)
     private val audioDraftSeq = AtomicLong(0L)
+    private val draftLock = Any()
     private var draftTranslationJob: Job? = null
     private var ocrHttpUpgradeJob: Job? = null
     private val ocrGeneration = AtomicLong(0L)
@@ -644,13 +650,25 @@ class TranslationPipeline internal constructor(
     init {
         if (fastTranslateOverride == null) {
             val translator = createTranslator(initialLanguage)
-            mlKitTranslator = translator
+            managedMlKitTranslator = ManagedTranslator(translator)
             triggerModelDownload(translator, initialLanguage)
         }
         finalQueueJob = scope.launch {
             for (req in finalChannel) {
                 processFinalRequest(req)
             }
+        }
+    }
+
+    private fun releaseManagedTranslator(managed: ManagedTranslator) {
+        val shouldCloseNow = synchronized(translatorLock) {
+            managed.inFlight = (managed.inFlight - 1).coerceAtLeast(0)
+            managed.closeRequested && managed.inFlight == 0
+        }
+        if (shouldCloseNow) {
+            try {
+                managed.translator.close()
+            } catch (_: Exception) {}
         }
     }
 
@@ -680,18 +698,24 @@ class TranslationPipeline internal constructor(
     }
 
     fun setSourceLanguage(language: SourceLanguage) {
-        val oldTranslator: Translator?
+        val toCloseNow: Translator?
         val newTranslator: Translator?
         synchronized(translatorLock) {
             if (isClosed || currentSourceLanguage == language) return
             currentSourceLanguage = language
             languageGeneration.incrementAndGet()
-            oldTranslator = mlKitTranslator
+            val oldManaged = managedMlKitTranslator
+            if (oldManaged != null) {
+                oldManaged.closeRequested = true
+                toCloseNow = if (oldManaged.inFlight == 0) oldManaged.translator else null
+            } else {
+                toCloseNow = null
+            }
             newTranslator = if (fastTranslateOverride == null) createTranslator(language) else null
-            mlKitTranslator = newTranslator
+            managedMlKitTranslator = newTranslator?.let { ManagedTranslator(it) }
         }
         try {
-            oldTranslator?.close()
+            toCloseNow?.close()
         } catch (_: Exception) {}
         directAiCurrentVi.clear()
         directAiAppendContext.clear()
@@ -725,9 +749,14 @@ class TranslationPipeline internal constructor(
      */
     suspend fun translateFast(text: String): String? {
         if (text.isBlank()) return null
-        val (translator, lang) = synchronized(translatorLock) {
+        val (managed, lang) = synchronized(translatorLock) {
             if (isClosed) return null
-            mlKitTranslator to currentSourceLanguage
+            val m = if (fastTranslateOverride == null) {
+                managedMlKitTranslator?.also { it.inFlight++ }
+            } else {
+                null
+            }
+            m to currentSourceLanguage
         }
         val settings = SettingsRepository.settings.value
         val includeTech = settings.useTechGlossary
@@ -744,7 +773,7 @@ class TranslationPipeline internal constructor(
             val mlResult = if (fastTranslateOverride != null) {
                 fastTranslateOverride.invoke(preprocessed, lang) ?: return null
             } else {
-                val activeTranslator = translator ?: return null
+                val activeTranslator = managed?.translator ?: return null
                 activeTranslator.translate(preprocessed).awaitCancellable()
             }
             if (!isValidVietnamese(text, mlResult, preprocessed)) {
@@ -764,6 +793,10 @@ class TranslationPipeline internal constructor(
         } catch (e: Exception) {
             Log.d(TAG, "ML Kit translate error: ${e.message}")
             null
+        } finally {
+            if (managed != null) {
+                releaseManagedTranslator(managed)
+            }
         }
     }
 
@@ -822,79 +855,108 @@ class TranslationPipeline internal constructor(
     fun translateDraft(text: String, appendContext: Boolean = true) {
         val cleaned = text.trim()
         if (cleaned.isEmpty()) return
-        if (cleaned == lastDraftInputText && draftTranslationJob?.isActive == true) return
-        lastDraftInputText = cleaned
-        pendingDraftText = cleaned
-        pendingDraftAppendContext = appendContext
         silenceAutoClearJob?.cancel()
 
-        // Không hủy job dịch nháp đang chạy để tránh starvation khi Vosk bắn Partial liên tục mỗi 20-200ms
-        if (draftTranslationJob?.isActive == true) return
+        val gen: Long
+        synchronized(draftLock) {
+            if (cleaned == lastDraftInputText && draftTranslationJob?.isActive == true) return
+            lastDraftInputText = cleaned
+            pendingDraftText = cleaned
+            pendingDraftAppendContext = appendContext
+            // Không hủy job dịch nháp đang chạy để tránh starvation khi Vosk bắn Partial liên tục mỗi 20-200ms
+            if (draftTranslationJob?.isActive == true) return
+            gen = languageGeneration.get()
+            draftTranslationJob = scope.launch {
+                val selfJob = coroutineContext[Job]
+                try {
+                    delay(120L)
+                    while (true) {
+                        val nextItem = synchronized(draftLock) {
+                            val t = pendingDraftText
+                            if (t == null) {
+                                if (draftTranslationJob === selfJob) {
+                                    draftTranslationJob = null
+                                }
+                                null
+                            } else {
+                                pendingDraftText = null
+                                t to pendingDraftAppendContext
+                            }
+                        } ?: break
+                        val (currentText, currentAppend) = nextItem
+                        val draftId = draftTranslationId.get()
 
-        val gen = languageGeneration.get()
-        draftTranslationJob = scope.launch {
-            try {
-                delay(120L)
-                while (true) {
-                    val currentText = pendingDraftText ?: break
-                    val currentAppend = pendingDraftAppendContext
-                    pendingDraftText = null
-                    val draftId = draftTranslationId.get()
-
-                    val translated = translateFast(currentText)
-                    if (gen != languageGeneration.get()) return@launch
-                    if (translated != null) {
-                        lastDraftTranslated = translated
-                        if (draftId == draftTranslationId.get()) {
-                            activeDraftOriginal = currentText
-                            activeDraftTranslated = translated
-                            val maxKeep = (effectiveMaxHistorySentences() - 1).coerceAtLeast(1)
-                            val recent = historyMutex.withLock {
-                                history.takeLast(maxKeep)
+                        val translated = translateFast(currentText)
+                        if (gen != languageGeneration.get()) return@launch
+                        if (translated != null) {
+                            lastDraftTranslated = translated
+                            if (draftId == draftTranslationId.get()) {
+                                activeDraftOriginal = currentText
+                                activeDraftTranslated = translated
+                                val maxKeep = (effectiveMaxHistorySentences() - 1).coerceAtLeast(1)
+                                val recent = historyMutex.withLock {
+                                    history.takeLast(maxKeep)
+                                }
+                                val formattedDraft = formatDisplayTranslation(translated)
+                                val displayOriginal = if (currentAppend) {
+                                    joinRollingTranscript(recent.map { it.original } + currentText)
+                                } else {
+                                    currentText
+                                }
+                                val displaySegments = if (currentAppend) {
+                                    recent.map {
+                                        SubtitleDisplaySegment(
+                                            text = formatDisplayTranslation(it.translated),
+                                            isSettled = it.isSettled
+                                        )
+                                    } + SubtitleDisplaySegment(formattedDraft, isSettled = false)
+                                } else {
+                                    listOf(SubtitleDisplaySegment(formattedDraft, isSettled = false))
+                                }
+                                val displayTranslated = if (currentAppend) {
+                                    joinRollingTranscript(displaySegments.map { it.text })
+                                } else {
+                                    formattedDraft
+                                }
+                                emitSubtitle(
+                                    SubtitleState(
+                                        originalText = displayOriginal,
+                                        translatedText = displayTranslated,
+                                        isDraft = true,
+                                        hasDraftLastLine = true,
+                                        segments = displaySegments
+                                    ),
+                                    reason = "DRAFT_ML_KIT"
+                                )
                             }
-                            val formattedDraft = formatDisplayTranslation(translated)
-                            val displayOriginal = if (currentAppend) {
-                                joinRollingTranscript(recent.map { it.original } + currentText)
-                            } else {
-                                currentText
-                            }
-                            val displaySegments = if (currentAppend) {
-                                recent.map {
-                                    SubtitleDisplaySegment(
-                                        text = formatDisplayTranslation(it.translated),
-                                        isSettled = it.isSettled
-                                    )
-                                } + SubtitleDisplaySegment(formattedDraft, isSettled = false)
-                            } else {
-                                listOf(SubtitleDisplaySegment(formattedDraft, isSettled = false))
-                            }
-                            val displayTranslated = if (currentAppend) {
-                                joinRollingTranscript(displaySegments.map { it.text })
-                            } else {
-                                formattedDraft
-                            }
-                            emitSubtitle(
-                                SubtitleState(
-                                    originalText = displayOriginal,
-                                    translatedText = displayTranslated,
-                                    isDraft = true,
-                                    hasDraftLastLine = true,
-                                    segments = displaySegments
-                                ),
-                                reason = "DRAFT_ML_KIT"
-                            )
+                        } else {
+                            Log.d(TAG, "Draft rejected (not Vietnamese) for: $currentText")
                         }
-                    } else {
-                        Log.d(TAG, "Draft rejected (not Vietnamese) for: $currentText")
-                    }
 
-                    if (pendingDraftText == null) break
-                    delay(180L)
+                        val hasMore = synchronized(draftLock) {
+                            if (pendingDraftText == null) {
+                                if (draftTranslationJob === selfJob) {
+                                    draftTranslationJob = null
+                                }
+                                false
+                            } else {
+                                true
+                            }
+                        }
+                        if (!hasMore) break
+                        delay(180L)
+                    }
+                } catch (_: CancellationException) {
+                    // Bỏ qua khi bị hủy do có câu Final tới
+                } catch (e: Exception) {
+                    Log.d(TAG, "Draft translation skipped/error: ${e.message}")
+                } finally {
+                    synchronized(draftLock) {
+                        if (draftTranslationJob === selfJob) {
+                            draftTranslationJob = null
+                        }
+                    }
                 }
-            } catch (_: CancellationException) {
-                // Bỏ qua khi bị hủy do có câu Final tới
-            } catch (e: Exception) {
-                Log.d(TAG, "Draft translation skipped/error: ${e.message}")
             }
         }
     }
@@ -902,12 +964,20 @@ class TranslationPipeline internal constructor(
     fun translateFinal(text: String, appendContext: Boolean = true) {
         val cleaned = text.trim()
         if (cleaned.isEmpty()) return
-        scheduleSilenceAutoClear()
+        // Chỉ hẹn giờ tự xóa khi im lặng cho chế độ Audio (OCR đã tự xóa qua OcrBlank; không xóa khi phim tạm dừng)
+        if (appendContext) {
+            scheduleSilenceAutoClear()
+        } else {
+            silenceAutoClearJob?.cancel()
+            silenceAutoClearJob = null
+        }
 
-        draftTranslationJob?.cancel()
-        draftTranslationJob = null
-        pendingDraftText = null
-        lastDraftInputText = ""
+        synchronized(draftLock) {
+            draftTranslationJob?.cancel()
+            draftTranslationJob = null
+            pendingDraftText = null
+            lastDraftInputText = ""
+        }
         activeDraftOriginal = ""
         activeDraftTranslated = ""
         pendingDirectOcrSource = ""
@@ -1073,6 +1143,14 @@ class TranslationPipeline internal constructor(
         aiBatcher.cancelTimer()
     }
 
+    fun invalidateAiBatcherSync() {
+        aiBatcher.invalidateGeneration()
+    }
+
+    fun resetAiSession() {
+        aiRefinerRouter.resetSession()
+    }
+
     suspend fun clearAiHistory() {
         directAiCurrentVi.clear()
         directAiAppendContext.clear()
@@ -1229,6 +1307,11 @@ class TranslationPipeline internal constructor(
         }
     }
 
+    fun emitExternalSubtitle(state: SubtitleState, reason: String) {
+        silenceAutoClearJob?.cancel()
+        emitSubtitle(state, reason = reason)
+    }
+
     fun updateDirectSubtitle(
         translatedText: String,
         hasDraftLastLine: Boolean = false,
@@ -1255,13 +1338,15 @@ class TranslationPipeline internal constructor(
 
     fun clearSubtitleAndHistory() {
         silenceAutoClearJob?.cancel()
-        draftTranslationJob?.cancel()
-        draftTranslationJob = null
+        synchronized(draftLock) {
+            draftTranslationJob?.cancel()
+            draftTranslationJob = null
+            pendingDraftText = null
+            lastDraftInputText = ""
+        }
         ocrHttpUpgradeJob?.cancel()
         ocrHttpUpgradeJob = null
         ocrGeneration.incrementAndGet()
-        pendingDraftText = null
-        lastDraftInputText = ""
         activeDraftOriginal = ""
         activeDraftTranslated = ""
         pendingDirectOcrSource = ""
@@ -1340,19 +1425,31 @@ class TranslationPipeline internal constructor(
     }
 
     fun close() {
-        draftTranslationJob?.cancel()
+        synchronized(draftLock) {
+            draftTranslationJob?.cancel()
+            draftTranslationJob = null
+            pendingDraftText = null
+        }
         ocrHttpUpgradeJob?.cancel()
         silenceAutoClearJob?.cancel()
         finalChannel.close()
         finalQueueJob.cancel()
         aiBatcher.cancelTimer()
         aiRefinerRouter.close()
+        val toCloseNow: Translator?
         synchronized(translatorLock) {
             isClosed = true
-            try {
-                mlKitTranslator?.close()
-            } catch (_: Exception) {}
-            mlKitTranslator = null
+            val managed = managedMlKitTranslator
+            managedMlKitTranslator = null
+            if (managed != null) {
+                managed.closeRequested = true
+                toCloseNow = if (managed.inFlight == 0) managed.translator else null
+            } else {
+                toCloseNow = null
+            }
         }
+        try {
+            toCloseNow?.close()
+        } catch (_: Exception) {}
     }
 }

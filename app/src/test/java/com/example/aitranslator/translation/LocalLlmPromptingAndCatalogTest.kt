@@ -226,4 +226,15 @@ class LocalLlmPromptingAndCatalogTest {
         val finalEmit = parser.finish()
         assertEquals(listOf(1 to "Đợi tớ với!"), finalEmit)
     }
+
+    @Test
+    fun `estimateTokenCount accounts accurately for Vietnamese diacritics and CJK characters`() {
+        val enTokens = LiteRtLmEngineAdapter.estimateTokenCount("We need to go right now.")
+        val viTokens = LiteRtLmEngineAdapter.estimateTokenCount("Chúng ta phải đi ngay lập tức!")
+        val jaTokens = LiteRtLmEngineAdapter.estimateTokenCount("見つかる前にここから逃げないと！")
+
+        assertEquals(8, enTokens)
+        assertTrue("Vietnamese token estimate should exceed naive length/3, got $viTokens", viTokens > 12)
+        assertEquals(16, jaTokens)
+    }
 }

@@ -139,6 +139,7 @@ object SettingsRepository {
     private var prefs: SharedPreferences? = null
     private var secretPrefs: SharedPreferences? = null
     private var lastQuotaDate: String = ""
+    private var lastPersistedSecretKeys: List<String>? = null
 
     private val dateFormatThreadLocal = object : ThreadLocal<SimpleDateFormat>() {
         override fun initialValue(): SimpleDateFormat = SimpleDateFormat("yyyy-MM-dd", Locale.US)
@@ -289,6 +290,7 @@ object SettingsRepository {
         if (legacyKey != null) {
             p.edit(commit = true) { remove("geminiApiKey") }
         }
+        lastPersistedSecretKeys = effectiveKeys
         val effectivePrimaryKey = effectiveKeys.firstOrNull() ?: ""
 
         val today = todayString()
@@ -319,6 +321,10 @@ object SettingsRepository {
             ?.takeIf { it.isNotEmpty() }
             ?: DEFAULT_GEMINI_MODEL
 
+        // Dọn ghi chú phim cũ (đã bỏ khỏi UI) để tránh tồn đọng ngầm trong prompt AI
+        if (p.contains("movieContextNote")) {
+            p.edit { remove("movieContextNote") }
+        }
         val loaded = SubtitleSettings(
             textSize = p.getFloat("textSize", 20f),
             bgOpacity = p.getFloat("bgOpacity", 0.55f),
@@ -331,7 +337,7 @@ object SettingsRepository {
             ocrHeight = p.getInt("ocrHeight", 400),
             movieMode = p.getBoolean("movieMode", true),
             movieGenreCode = MovieGenre.fromCode(p.getString("movieGenreCode", null)).code,
-            movieContextNote = p.getString("movieContextNote", "") ?: "",
+            movieContextNote = "",
             geminiTriggerWords = p.getInt("geminiTriggerWords", DEFAULT_GEMINI_TRIGGER_WORDS).coerceIn(6, 30),
             geminiBatchSize = p.getInt("geminiBatchSize", DEFAULT_GEMINI_BATCH_SIZE).coerceIn(2, 6),
             geminiIdleFlushMs = p.getLong("geminiIdleFlushMs", DEFAULT_GEMINI_IDLE_FLUSH_MS).coerceIn(500L, 3_000L),
@@ -466,9 +472,12 @@ object SettingsRepository {
             putString("lastMode", newSettings.lastMode)
             putString("sourceLanguageCode", newSettings.sourceLanguageCode)
         }
-        secretPrefs?.edit {
-            putString("geminiApiKey", primaryKey)
-            putString("geminiApiKeys", normalizedKeys.joinToString("\n"))
+        if (lastPersistedSecretKeys != normalizedKeys) {
+            lastPersistedSecretKeys = normalizedKeys
+            secretPrefs?.edit {
+                putString("geminiApiKey", primaryKey)
+                putString("geminiApiKeys", normalizedKeys.joinToString("\n"))
+            }
         }
     }
 
@@ -539,6 +548,7 @@ object SettingsRepository {
         prefs = null
         secretPrefs = null
         lastQuotaDate = quotaDate
+        lastPersistedSecretKeys = null
         _settings.value = settings
     }
 }

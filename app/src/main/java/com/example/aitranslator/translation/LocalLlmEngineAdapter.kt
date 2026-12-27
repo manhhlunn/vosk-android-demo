@@ -89,8 +89,17 @@ class LiteRtLmEngineAdapter(context: Context) : LocalLlmEngineAdapter {
         private const val SAMPLER_TOP_P = 0.9
         private const val SAMPLER_TEMPERATURE = 0.2
 
-        internal fun estimateTokenCount(text: String): Int =
-            ((text.length + 2) / 3).coerceAtLeast(1)
+        internal fun estimateTokenCount(text: String): Int {
+            if (text.isEmpty()) return 1
+            var asciiCount = 0
+            var nonAsciiCount = 0
+            for (i in text.indices) {
+                if (text[i].code < 128) asciiCount++ else nonAsciiCount++
+            }
+            // Tiếng Việt có dấu & chữ CJK tốn nhiều token hơn ASCII (~1 token/ký tự phi ASCII, ~3 ký tự ASCII/token)
+            val asciiTokens = if (asciiCount > 0) (asciiCount + 2) / 3 else 0
+            return (asciiTokens + nonAsciiCount).coerceAtLeast(1)
+        }
 
         internal fun estimateTurnTokens(userPrompt: String, maxOutputTokens: Int): Int =
             estimateTokenCount(userPrompt) + maxOutputTokens + TURN_OVERHEAD_TOKENS

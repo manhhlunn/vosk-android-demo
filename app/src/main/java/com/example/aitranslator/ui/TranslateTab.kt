@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -80,40 +81,68 @@ internal fun TranslateTab(
             ) {
                 SectionTitle("Điều khiển dịch")
 
-                ExposedDropdownMenuBox(
-                    expanded = langMenuExpanded,
-                    onExpandedChange = { langMenuExpanded = !langMenuExpanded },
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    OutlinedTextField(
-                        value = "${selectedLanguage.displayName} → Tiếng Việt",
-                        onValueChange = {},
-                        readOnly = true,
-                        label = { Text("Ngôn ngữ nguồn (Audio / OCR / Live Caption)") },
-                        trailingIcon = {
-                            ExposedDropdownMenuDefaults.TrailingIcon(expanded = langMenuExpanded)
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .menuAnchor(
-                                type = ExposedDropdownMenuAnchorType.PrimaryNotEditable,
-                                enabled = true
-                            )
-                    )
-                    ExposedDropdownMenu(
-                        expanded = langMenuExpanded,
-                        onDismissRequest = { langMenuExpanded = false }
+                if (currentMode == TranslationMode.LIVE_TRANSLATE) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = Color(0xFFE8F5E9),
+                        border = BorderStroke(1.dp, Color(0xFFA5D6A7)),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        SourceLanguage.entries.forEach { lang ->
-                            val hasVosk = availableVoskModels.contains(lang.voskModelDir)
-                            val suffix = if (hasVosk) " · Vosk ✓" else ""
-                            DropdownMenuItem(
-                                text = { Text("${lang.displayName}$suffix") },
-                                onClick = {
-                                    SettingsRepository.update { it.copy(sourceLanguageCode = lang.code) }
-                                    langMenuExpanded = false
-                                }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "Tự động nhận diện (70+ ngôn ngữ) → Tiếng Việt",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color(0xFF1B5E20)
                             )
+                            Text(
+                                text = "Stream trực tiếp âm thanh qua WebSocket gemini-4-live-translate (tự ngủ khi im lặng, dùng chung Thể loại phim).",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFF2E7D32)
+                            )
+                        }
+                    }
+                } else {
+                    ExposedDropdownMenuBox(
+                        expanded = langMenuExpanded,
+                        onExpandedChange = { langMenuExpanded = !langMenuExpanded },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        OutlinedTextField(
+                            value = "${selectedLanguage.displayName} → Tiếng Việt",
+                            onValueChange = {},
+                            readOnly = true,
+                            label = { Text("Ngôn ngữ nguồn (Audio / OCR / Live Caption)") },
+                            trailingIcon = {
+                                ExposedDropdownMenuDefaults.TrailingIcon(expanded = langMenuExpanded)
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .menuAnchor(
+                                    type = ExposedDropdownMenuAnchorType.PrimaryNotEditable,
+                                    enabled = true
+                                )
+                        )
+                        ExposedDropdownMenu(
+                            expanded = langMenuExpanded,
+                            onDismissRequest = { langMenuExpanded = false }
+                        ) {
+                            SourceLanguage.entries.forEach { lang ->
+                                val hasVosk = availableVoskModels.contains(lang.voskModelDir)
+                                val suffix = if (hasVosk) " · Vosk ✓" else ""
+                                DropdownMenuItem(
+                                    text = { Text("${lang.displayName}$suffix") },
+                                    onClick = {
+                                        SettingsRepository.update { it.copy(sourceLanguageCode = lang.code) }
+                                        langMenuExpanded = false
+                                    }
+                                )
+                            }
                         }
                     }
                 }
@@ -128,30 +157,55 @@ internal fun TranslateTab(
                 )
                 Spacer(modifier = Modifier.height(6.dp))
 
-                Row(
+                Column(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    ModeChoiceButton(
-                        label = TranslationMode.AUDIO.displayName,
-                        selected = currentMode == TranslationMode.AUDIO,
-                        modifier = Modifier.weight(1f)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        SettingsRepository.update { it.copy(lastMode = TranslationMode.AUDIO.code) }
+                        ModeChoiceButton(
+                            label = TranslationMode.AUDIO.displayName,
+                            selected = currentMode == TranslationMode.AUDIO,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 44.dp)
+                        ) {
+                            SettingsRepository.update { it.copy(lastMode = TranslationMode.AUDIO.code) }
+                        }
+                        ModeChoiceButton(
+                            label = TranslationMode.OCR.displayName,
+                            selected = currentMode == TranslationMode.OCR,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 44.dp)
+                        ) {
+                            SettingsRepository.update { it.copy(lastMode = TranslationMode.OCR.code) }
+                        }
                     }
-                    ModeChoiceButton(
-                        label = TranslationMode.OCR.displayName,
-                        selected = currentMode == TranslationMode.OCR,
-                        modifier = Modifier.weight(1f)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        SettingsRepository.update { it.copy(lastMode = TranslationMode.OCR.code) }
-                    }
-                    ModeChoiceButton(
-                        label = TranslationMode.LIVE_CAPTION.displayName,
-                        selected = currentMode == TranslationMode.LIVE_CAPTION,
-                        modifier = Modifier.weight(1.25f)
-                    ) {
-                        SettingsRepository.update { it.copy(lastMode = TranslationMode.LIVE_CAPTION.code) }
+                        ModeChoiceButton(
+                            label = TranslationMode.LIVE_CAPTION.displayName,
+                            selected = currentMode == TranslationMode.LIVE_CAPTION,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 44.dp)
+                        ) {
+                            SettingsRepository.update { it.copy(lastMode = TranslationMode.LIVE_CAPTION.code) }
+                        }
+                        ModeChoiceButton(
+                            label = TranslationMode.LIVE_TRANSLATE.displayName,
+                            selected = currentMode == TranslationMode.LIVE_TRANSLATE,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 44.dp)
+                        ) {
+                            SettingsRepository.update { it.copy(lastMode = TranslationMode.LIVE_TRANSLATE.code) }
+                        }
                     }
                 }
 
@@ -169,9 +223,47 @@ internal fun TranslateTab(
                         .height(48.dp)
                 ) {
                     Text(
-                        text = if (isServiceRunning) "Dừng dịch" else "Bật dịch (${currentMode.code})",
+                        text = if (isServiceRunning) "Dừng dịch" else "Bật dịch (${currentMode.displayName})",
                         fontWeight = FontWeight.SemiBold
                     )
+                }
+            }
+        }
+
+        if (currentMode == TranslationMode.LIVE_TRANSLATE && settings.effectiveGeminiApiKeys.isEmpty()) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = Color(0xFFFFF3E0),
+                border = BorderStroke(1.dp, Color(0xFFFFB74D)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp)
+                    ) {
+                        Text(
+                            text = "Thiếu Gemini API Key cho Live Translate",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = Color(0xFFE65100),
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Cần ít nhất 1 Gemini API Key để mở kết nối dịch trực tiếp.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFF6D4C41)
+                        )
+                    }
+                    TextButton(onClick = { onNavigateToTab(AppTab.AI_MOVIE) }) {
+                        Text("Thêm Key")
+                    }
                 }
             }
         }
@@ -239,25 +331,30 @@ internal fun TranslateTab(
                     summary = buildString {
                         append(if (settings.movieMode) "Phim: Bật" else "Phim: Tắt")
                         append(" · ${settings.movieGenre.displayName}")
-                        append("\nAI: ")
-                        if (!settings.aiRefineEnabled) {
-                            append("Đang tắt")
+                        if (currentMode == TranslationMode.LIVE_TRANSLATE) {
+                            val keyCount = settings.effectiveGeminiApiKeys.size
+                            append("\nSocket: gemini-4-live-translate · $keyCount key")
                         } else {
-                            when (settings.aiProviderMode) {
-                                AiProviderMode.GEMINI_ONLY -> {
-                                    val keyCount = settings.effectiveGeminiApiKeys.size
-                                    append("Gemini (${settings.geminiModel}) · $keyCount key · đã dùng ${settings.aiCallsToday} lượt")
-                                }
-                                AiProviderMode.GOOGLE_HTTP -> {
-                                    append("Google Dịch (HTTP)")
-                                }
-                                AiProviderMode.LOCAL_ONLY -> {
-                                    val status = if (isLocalModelReady) localModelLabel else "Chưa tải model"
-                                    append("AI Local · $status")
-                                }
-                                AiProviderMode.AUTO -> {
-                                    val fallbackLabel = if (isLocalModelReady) "AI Local" else "Google HTTP"
-                                    append("Tự động · Gemini (${settings.aiCallsToday} lượt) → $fallbackLabel")
+                            append("\nAI: ")
+                            if (!settings.aiRefineEnabled) {
+                                append("Đang tắt")
+                            } else {
+                                when (settings.aiProviderMode) {
+                                    AiProviderMode.GEMINI_ONLY -> {
+                                        val keyCount = settings.effectiveGeminiApiKeys.size
+                                        append("Gemini (${settings.geminiModel}) · $keyCount key · đã dùng ${settings.aiCallsToday} lượt")
+                                    }
+                                    AiProviderMode.GOOGLE_HTTP -> {
+                                        append("Google Dịch (HTTP)")
+                                    }
+                                    AiProviderMode.LOCAL_ONLY -> {
+                                        val status = if (isLocalModelReady) localModelLabel else "Chưa tải model"
+                                        append("AI Local · $status")
+                                    }
+                                    AiProviderMode.AUTO -> {
+                                        val fallbackLabel = if (isLocalModelReady) "AI Local" else "Google HTTP"
+                                        append("Tự động · Gemini (${settings.aiCallsToday} lượt) → $fallbackLabel")
+                                    }
                                 }
                             }
                         }

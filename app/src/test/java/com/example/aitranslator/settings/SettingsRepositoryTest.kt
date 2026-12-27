@@ -38,6 +38,8 @@ class SettingsRepositoryTest {
         assertEquals(TranslationMode.AUDIO, TranslationMode.fromCode("AUDIO"))
         assertEquals(TranslationMode.OCR, TranslationMode.fromCode("ocr"))
         assertEquals(TranslationMode.LIVE_CAPTION, TranslationMode.fromCode("LIVE_CAPTION"))
+        assertEquals(TranslationMode.LIVE_TRANSLATE, TranslationMode.fromCode("LIVE_TRANSLATE"))
+        assertEquals(TranslationMode.LIVE_TRANSLATE, TranslationMode.fromCode("live_translate"))
         assertEquals(TranslationMode.AUDIO, TranslationMode.fromCode("invalid"))
     }
 

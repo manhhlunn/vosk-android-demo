@@ -1145,4 +1145,34 @@ class TranslationPipelineAndBatcherTest {
         assertEquals(2, flushedBatches.size)
         assertEquals(6, flushedBatches[1].size)
     }
+
+    @Test
+    fun `OCR subtitle stays visible past 8s pause in Movie Mode and clears only on OcrBlank`() = runTest {
+        SettingsRepository.resetForTest(
+            SubtitleSettings(movieMode = true, aiRefineEnabled = false),
+            quotaDate = "2026-12-27"
+        )
+        val pipeline = TranslationPipeline(
+            scope = backgroundScope,
+            initialLanguage = SourceLanguage.ENGLISH,
+            fastTranslateOverride = { _, _ -> "Đừng bỏ cuộc!" },
+            accurateTranslateOverride = { _, _ -> null }
+        )
+
+        pipeline.submitInput(TranslationInput.OcrText("Don't give up!"))
+        advanceTimeBy(100L)
+        runCurrent()
+        assertEquals("Đừng bỏ cuộc!", pipeline.subtitle.value.translatedText)
+
+        // Tạm dừng phim 15 giây trong OCR mode -> phụ đề tĩnh vẫn phải giữ nguyên trên màn hình
+        advanceTimeBy(15_000L)
+        runCurrent()
+        assertEquals("Đừng bỏ cuộc!", pipeline.subtitle.value.translatedText)
+
+        // Khi khung OCR trống thực sự -> xóa ngay
+        pipeline.submitInput(TranslationInput.OcrBlank)
+        runCurrent()
+        assertEquals("", pipeline.subtitle.value.translatedText)
+        pipeline.close()
+    }
 }

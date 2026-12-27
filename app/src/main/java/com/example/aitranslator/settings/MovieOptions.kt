@@ -19,6 +19,11 @@ enum class TranslationMode(
         code = "LIVE_CAPTION",
         displayName = "Live Caption",
         inputCorrectionGuidance = "Input is from real-time Live Caption ASR and may have occasional homophone slips or cut-off endings. Fix only obvious mishearings supported by CONTEXT; if a line is incomplete or ambiguous, translate only what is actually present and NEVER guess or invent new sentences."
+    ),
+    LIVE_TRANSLATE(
+        code = "LIVE_TRANSLATE",
+        displayName = "Live Translate",
+        inputCorrectionGuidance = "Input is continuous movie speech translated directly via Gemini Live Translate."
     );
 
     companion object {

@@ -64,6 +64,10 @@ class PermissionStatusCheckerTest {
             listOf(AppPermissionType.OVERLAY, AppPermissionType.ACCESSIBILITY, AppPermissionType.NOTIFICATION),
             noneGranted.missingRequiredFor(TranslationMode.LIVE_CAPTION)
         )
+        assertEquals(
+            listOf(AppPermissionType.OVERLAY, AppPermissionType.AUDIO, AppPermissionType.NOTIFICATION),
+            noneGranted.missingRequiredFor(TranslationMode.LIVE_TRANSLATE)
+        )
 
         val overlayAndNotifOnly = AppPermissionStatus(
             overlayGranted = true,
@@ -83,6 +87,10 @@ class PermissionStatusCheckerTest {
             listOf(AppPermissionType.ACCESSIBILITY),
             overlayAndNotifOnly.missingRequiredFor(TranslationMode.LIVE_CAPTION)
         )
+        assertEquals(
+            listOf(AppPermissionType.AUDIO),
+            overlayAndNotifOnly.missingRequiredFor(TranslationMode.LIVE_TRANSLATE)
+        )
 
         val allGranted = AppPermissionStatus(
             overlayGranted = true,
@@ -93,6 +101,7 @@ class PermissionStatusCheckerTest {
         assertTrue(allGranted.missingRequiredFor(TranslationMode.AUDIO).isEmpty())
         assertTrue(allGranted.missingRequiredFor(TranslationMode.OCR).isEmpty())
         assertTrue(allGranted.missingRequiredFor(TranslationMode.LIVE_CAPTION).isEmpty())
+        assertTrue(allGranted.missingRequiredFor(TranslationMode.LIVE_TRANSLATE).isEmpty())
 
         val autoAccessibilityViaWriteSecure = AppPermissionStatus(
             overlayGranted = true,

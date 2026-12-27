@@ -1,6 +1,7 @@
 package com.example.aitranslator.translation
 
 import com.example.aitranslator.settings.MovieGenre
+import java.util.Locale
 
 /**
  * Từ điển hỗ trợ dịch Anh -> Việt gồm 3 lớp tách biệt:
@@ -33,69 +34,103 @@ object TechGlossary {
     private val multiSpaceRegex = Regex(" {2,}")
     private val spaceBeforePunctRegex = Regex("\\s+([,.!?;:])")
 
-    // Khẩu ngữ / thành ngữ hội thoại phim ảnh ML Kit hay dịch sai nghĩa đen
-    private val moviePreprocessRules = listOf(
-        PhraseRule(Regex("(?i)\\bmy bad\\b"), "my mistake"),
-        PhraseRule(Regex("(?i)\\bcut it out\\b"), "stop doing that"),
-        PhraseRule(Regex("(?i)\\bknock it off\\b"), "stop doing that"),
-        PhraseRule(Regex("(?i)\\b(?:hang|hold) on\\b"), "wait a second"),
-        PhraseRule(Regex("(?i)\\bwait up\\b"), "wait for me"),
-        PhraseRule(Regex("(?i)\\bbeats me\\b"), "I have no idea"),
-        PhraseRule(Regex("(?i)\\bno big deal\\b"), "not a problem"),
-        PhraseRule(Regex("(?i)\\bpulling my leg\\b"), "joking with me"),
-        PhraseRule(Regex("(?i)\\bmessing with me\\b"), "joking with me"),
-        PhraseRule(Regex("(?i)\\bpiece of cake\\b"), "very easy"),
-        PhraseRule(Regex("(?i)\\bare you kidding me\\b"), "are you joking"),
-        PhraseRule(Regex("(?i)\\byou(?:'re| are) kidding me\\b"), "you are joking"),
-        PhraseRule(Regex("(?i)\\bgive me a break\\b"), "stop bothering me"),
-        PhraseRule(Regex("(?i)\\bfreaking out\\b"), "panicking"),
-        PhraseRule(Regex("(?i)\\bfreak out\\b"), "panic"),
-        PhraseRule(Regex("(?i)\\bscrewed up\\b"), "made a big mistake"),
-        PhraseRule(Regex("(?i)\\bscrew up\\b"), "make a mistake"),
-        PhraseRule(Regex("(?i)\\bfigure it out\\b"), "find the answer"),
-        PhraseRule(Regex("(?i)\\bdoesn't make sense\\b"), "is not logical"),
-        PhraseRule(Regex("(?i)\\bnever mind\\b"), "forget about it"),
-        PhraseRule(Regex("(?i)\\bwhat on earth\\b"), "what in the world"),
-        PhraseRule(Regex("(?i)\\btake it easy\\b"), "relax"),
-        PhraseRule(Regex("(?i)\\bon my way\\b"), "coming right now"),
-        PhraseRule(Regex("(?i)\\bnot a chance\\b"), "impossible"),
-        PhraseRule(Regex("(?i)\\bcount me in\\b"), "include me"),
-        PhraseRule(Regex("(?i)\\bbear with me\\b"), "be patient with me"),
-        PhraseRule(Regex("(?i)\\blong story short\\b"), "to summarize"),
-        PhraseRule(Regex("(?i)\\bout of the blue\\b"), "suddenly"),
-        PhraseRule(Regex("(?i)\\bso far so good\\b"), "everything is fine so far"),
-        PhraseRule(Regex("(?i)\\bfair enough\\b"), "that is reasonable"),
-        PhraseRule(Regex("(?i)\\bup to you\\b"), "your decision"),
-        PhraseRule(Regex("(?i)\\bknock yourself out\\b"), "go ahead and do it"),
-        PhraseRule(Regex("(?i)\\bno hard feelings\\b"), "no resentment"),
-        PhraseRule(Regex("(?i)\\bwatch your back\\b"), "be careful of danger behind you"),
-        PhraseRule(Regex("(?i)\\bon the same page\\b"), "in agreement"),
-        PhraseRule(Regex("(?i)\\bcall it a day\\b"), "stop working for today"),
-        PhraseRule(Regex("(?i)\\bwhat(?:'s| is) the catch\\b"), "what is the hidden problem"),
-        PhraseRule(Regex("(?i)\\bfor crying out loud\\b"), "oh come on"),
-        PhraseRule(Regex("(?i)\\bgive it a shot\\b"), "try it"),
-        PhraseRule(Regex("(?i)\\bkeep it together\\b"), "stay calm and composed"),
-        PhraseRule(Regex("(?i)\\bsnap out of it\\b"), "wake up and regain control"),
-        PhraseRule(Regex("(?i)\\bspill the beans\\b"), "reveal the secret"),
-        PhraseRule(Regex("(?i)\\bhit the road\\b"), "start leaving now"),
-        PhraseRule(Regex("(?i)\\bback off\\b"), "step back"),
-        PhraseRule(Regex("(?i)\\bget lost\\b"), "go away"),
-        PhraseRule(Regex("(?i)\\byou bet\\b"), "of course"),
-        PhraseRule(Regex("(?i)\\bdead serious\\b"), "completely serious"),
-        PhraseRule(Regex("(?i)\\bmake up your mind\\b"), "decide now")
+    private class CompiledPhraseReplacer(
+        exactPhrases: Map<String, String>,
+        private val fallbackRules: List<PhraseRule> = emptyList()
+    ) {
+        private val lookup: Map<String, String> = exactPhrases.entries.associate { (k, v) ->
+            k.lowercase(Locale.ROOT) to v
+        }
+        private val combinedRegex: Regex? = if (lookup.isEmpty()) {
+            null
+        } else {
+            val alternation = lookup.keys
+                .sortedByDescending { it.length }
+                .joinToString("|") { Regex.escape(it) }
+            Regex("(?i)\\b(?:$alternation)\\b")
+        }
+
+        fun replaceAll(input: String): String {
+            var result = combinedRegex?.replace(input) { match ->
+                lookup[match.value.lowercase(Locale.ROOT)] ?: match.value
+            } ?: input
+            for ((pattern, replacement) in fallbackRules) {
+                result = pattern.replace(result, replacement)
+            }
+            return result
+        }
+    }
+
+    // Khẩu ngữ / thành ngữ hội thoại phim ảnh ML Kit hay dịch sai nghĩa đen (gộp 1 pass Regex thay vì ~50 pass)
+    private val moviePreprocessReplacer = CompiledPhraseReplacer(
+        exactPhrases = mapOf(
+            "my bad" to "my mistake",
+            "cut it out" to "stop doing that",
+            "knock it off" to "stop doing that",
+            "hang on" to "wait a second",
+            "hold on" to "wait a second",
+            "wait up" to "wait for me",
+            "beats me" to "I have no idea",
+            "no big deal" to "not a problem",
+            "pulling my leg" to "joking with me",
+            "messing with me" to "joking with me",
+            "piece of cake" to "very easy",
+            "are you kidding me" to "are you joking",
+            "you're kidding me" to "you are joking",
+            "you are kidding me" to "you are joking",
+            "give me a break" to "stop bothering me",
+            "freaking out" to "panicking",
+            "freak out" to "panic",
+            "screwed up" to "made a big mistake",
+            "screw up" to "make a mistake",
+            "figure it out" to "find the answer",
+            "doesn't make sense" to "is not logical",
+            "never mind" to "forget about it",
+            "what on earth" to "what in the world",
+            "take it easy" to "relax",
+            "on my way" to "coming right now",
+            "not a chance" to "impossible",
+            "count me in" to "include me",
+            "bear with me" to "be patient with me",
+            "long story short" to "to summarize",
+            "out of the blue" to "suddenly",
+            "so far so good" to "everything is fine so far",
+            "fair enough" to "that is reasonable",
+            "up to you" to "your decision",
+            "knock yourself out" to "go ahead and do it",
+            "no hard feelings" to "no resentment",
+            "watch your back" to "be careful of danger behind you",
+            "on the same page" to "in agreement",
+            "call it a day" to "stop working for today",
+            "what's the catch" to "what is the hidden problem",
+            "what is the catch" to "what is the hidden problem",
+            "for crying out loud" to "oh come on",
+            "give it a shot" to "try it",
+            "keep it together" to "stay calm and composed",
+            "snap out of it" to "wake up and regain control",
+            "spill the beans" to "reveal the secret",
+            "hit the road" to "start leaving now",
+            "back off" to "step back",
+            "get lost" to "go away",
+            "you bet" to "of course",
+            "dead serious" to "completely serious",
+            "make up your mind" to "decide now"
+        )
     )
 
     // Tiền xử lý đặc thù theo thể loại (chỉ kích hoạt khi chọn đúng thể loại)
-    private val actionCrimePreprocessRules = listOf(
-        PhraseRule(Regex("(?i)\\bcopy that\\b"), "understood"),
-        PhraseRule(Regex("(?i)\\broger that\\b"), "understood"),
-        PhraseRule(Regex("(?i)\\bstand down\\b"), "lower your weapons"),
-        PhraseRule(Regex("(?i)\\bcall for backup\\b"), "call for reinforcements"),
-        PhraseRule(Regex("(?i)\\bneed backup\\b"), "need reinforcements"),
-        PhraseRule(Regex("(?i)\\bsend backup\\b"), "send reinforcements"),
-        PhraseRule(Regex("(?i)\\bwearing a wire\\b"), "wearing a hidden microphone"),
-        PhraseRule(Regex("(?i)\\bdrop the gun\\b"), "put down the gun"),
-        PhraseRule(Regex("(?i)\\bhands up\\b"), "raise your hands")
+    private val actionCrimePreprocessReplacer = CompiledPhraseReplacer(
+        exactPhrases = mapOf(
+            "copy that" to "understood",
+            "roger that" to "understood",
+            "stand down" to "lower your weapons",
+            "call for backup" to "call for reinforcements",
+            "need backup" to "need reinforcements",
+            "send backup" to "send reinforcements",
+            "wearing a wire" to "wearing a hidden microphone",
+            "drop the gun" to "put down the gun",
+            "hands up" to "raise your hands"
+        )
     )
 
     // Hậu xử lý đặc thù cho Hành động / Hình sự / Trinh thám
@@ -137,19 +172,23 @@ object TechGlossary {
     )
 
     // Tiền xử lý dành riêng cho nội dung CNTT / AI / tài liệu kỹ thuật
-    private val techPreprocessRules = listOf(
-        PhraseRule(Regex("(?i)\\bfrontier models\\b"), "leading AI models"),
-        PhraseRule(Regex("(?i)\\bfrontier model\\b"), "leading AI model"),
-        PhraseRule(Regex("(?i)\\bsticking to\\b"), "continuing with"),
-        PhraseRule(Regex("(?i)\\bstick to\\b"), "use"),
-        PhraseRule(Regex("(?i)\\bproper dividers\\b"), "clear section separators"),
-        PhraseRule(Regex("(?i)\\bdividers\\b"), "section separators"),
-        PhraseRule(Regex("(?i)\\broom for interpretation\\b"), "many ways to interpret it"),
-        PhraseRule(Regex("(?i)\\bbrain\\s*power\\b"), "mental effort"),
-        PhraseRule(Regex("(?i)\\bcomes down to\\b"), "depends on"),
-        PhraseRule(Regex("(?i)\\bcome down to\\b"), "depend on"),
-        PhraseRule(Regex("(?i)\\bcertain niches\\b"), "specialized areas"),
-        PhraseRule(Regex("(?i)\\bin niches\\b"), "in specialized areas")
+    private val techPreprocessReplacer = CompiledPhraseReplacer(
+        exactPhrases = mapOf(
+            "frontier models" to "leading AI models",
+            "frontier model" to "leading AI model",
+            "sticking to" to "continuing with",
+            "stick to" to "use",
+            "proper dividers" to "clear section separators",
+            "dividers" to "section separators",
+            "room for interpretation" to "many ways to interpret it",
+            "comes down to" to "depends on",
+            "come down to" to "depend on",
+            "certain niches" to "specialized areas",
+            "in niches" to "in specialized areas"
+        ),
+        fallbackRules = listOf(
+            PhraseRule(Regex("(?i)\\bbrain\\s*power\\b"), "mental effort")
+        )
     )
 
     // Hậu xử lý riêng cho nội dung CNTT / AI
@@ -247,19 +286,12 @@ object TechGlossary {
     ): String {
         var result = source
         if (includeTechRules) {
-            for ((pattern, replacement) in techPreprocessRules) {
-                result = pattern.replace(result, replacement)
-            }
+            result = techPreprocessReplacer.replaceAll(result)
         }
         if (genre == MovieGenre.ACTION_CRIME || genre == MovieGenre.HORROR_MYSTERY || genre == MovieGenre.SCI_FI_FANTASY) {
-            for ((pattern, replacement) in actionCrimePreprocessRules) {
-                result = pattern.replace(result, replacement)
-            }
+            result = actionCrimePreprocessReplacer.replaceAll(result)
         }
-        for ((pattern, replacement) in moviePreprocessRules) {
-            result = pattern.replace(result, replacement)
-        }
-        return result
+        return moviePreprocessReplacer.replaceAll(result)
     }
 
     private fun applyConditionalPostRules(

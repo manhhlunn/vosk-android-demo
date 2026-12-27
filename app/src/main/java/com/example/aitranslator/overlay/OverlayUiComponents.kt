@@ -48,6 +48,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -59,6 +60,7 @@ import com.example.aitranslator.settings.SubtitleSettings
 import com.example.aitranslator.settings.TranslationMode
 import com.example.aitranslator.translation.ActiveAiBackend
 import com.example.aitranslator.translation.FormattedSubtitleSpan
+import com.example.aitranslator.translation.LiveTranslateConnectionState
 import com.example.aitranslator.translation.ModelDownloadStatus
 import com.example.aitranslator.translation.SubtitleDisplaySegment
 import com.example.aitranslator.translation.SubtitleState
@@ -111,6 +113,7 @@ internal fun SubtitleOverlayContent(
     currentMode: TranslationMode,
     modelStatus: ModelDownloadStatus,
     activeAiBackend: ActiveAiBackend = ActiveAiBackend.NONE,
+    liveTranslateState: LiveTranslateConnectionState = LiveTranslateConnectionState.Idle,
     isAiRefineAvailable: Boolean = true,
     isLiveCaptionPinned: Boolean,
     isTouchLocked: Boolean,
@@ -131,11 +134,14 @@ internal fun SubtitleOverlayContent(
 
     val isLiveCaption = currentMode == TranslationMode.LIVE_CAPTION
     val isOcr = currentMode == TranslationMode.OCR
-    val isRollingMode = isLiveCaption || currentMode == TranslationMode.AUDIO
+    val isLiveTranslate = currentMode == TranslationMode.LIVE_TRANSLATE
+    val isRollingMode = isLiveCaption || currentMode == TranslationMode.AUDIO || isLiveTranslate
     val isFullCover = isLiveCaption &&
         !isLiveCaptionPinned &&
         settings.liveCaptionDisplayStyle == LiveCaptionDisplayStyle.FULL_COVER
-    val aiOnlyMode = settings.subtitleDisplayMode == SubtitleDisplayMode.AI_ONLY && isAiRefineAvailable
+    val aiOnlyMode = !isLiveTranslate &&
+        settings.subtitleDisplayMode == SubtitleDisplayMode.AI_ONLY &&
+        isAiRefineAvailable
 
     val effectiveMaxLines = if (isLandscape) {
         minOf(settings.maxSubtitleLines, 2)
@@ -160,26 +166,46 @@ internal fun SubtitleOverlayContent(
     }
 
     val hasVisibleText = displaySpans.isNotEmpty()
-    val showDownloadingHint = modelStatus is ModelDownloadStatus.Downloading
-    val showLocalLoadingHint = activeAiBackend == ActiveAiBackend.LOCAL_LOADING
-    val showLocalFallbackChip = !isTouchLocked &&
+    val showDownloadingHint = !isLiveTranslate && modelStatus is ModelDownloadStatus.Downloading
+    val showLocalLoadingHint = !isLiveTranslate && activeAiBackend == ActiveAiBackend.LOCAL_LOADING
+    val showLocalFallbackChip = !isLiveTranslate &&
+        !isTouchLocked &&
         activeAiBackend == ActiveAiBackend.LOCAL_FALLBACK &&
         hasVisibleText
+    val liveTranslateStatusBadge: Pair<String, Color>? = if (isLiveTranslate) {
+        when (liveTranslateState) {
+            is LiveTranslateConnectionState.Connecting ->
+                "⏳ Đang kết nối Live..." to Color(0xFFFFD54F)
+            is LiveTranslateConnectionState.Reconnecting ->
+                "🔄 ${liveTranslateState.reason}" to Color(0xFFFFB74D)
+            is LiveTranslateConnectionState.Error ->
+                "⚠️ ${liveTranslateState.message}" to Color(0xFFEF9A9A)
+            LiveTranslateConnectionState.Sleeping ->
+                if (!isTouchLocked) "💤 Live · Chờ âm thanh" to Color(0xFFB0BEC5) else null
+            is LiveTranslateConnectionState.Active ->
+                if (!isTouchLocked && hasVisibleText) "🟢 Live" to Color(0xFFA5D6A7) else null
+            LiveTranslateConnectionState.Idle -> null
+        }
+    } else {
+        null
+    }
     val showLiveCaptionResnap = !isTouchLocked && isLiveCaption && isLiveCaptionPinned && hasVisibleText
     val showOcrControls = !isTouchLocked && isOcr
     val showLockChip = !isTouchLocked && hasVisibleText
     val showHeaderRow = showDownloadingHint ||
         showLocalLoadingHint ||
         showLocalFallbackChip ||
+        liveTranslateStatusBadge != null ||
         showOcrControls ||
         showLiveCaptionResnap ||
         showLockChip
 
-    // Ẩn nền khi không có chữ (tránh dải đen che phim ở cảnh im lặng hoặc đang chờ AI ở chế độ 100% AI)
+    // Ẩn nền khi không có chữ (chỉ hiện nền mờ nhỏ nếu đang có badge trạng thái Live Translate)
     val bgColor = when {
-        !hasVisibleText -> Color.Transparent
-        isFullCover -> Color(0xFF121212).copy(alpha = settings.bgOpacity.coerceAtLeast(0.92f))
-        else -> Color.Black.copy(alpha = settings.bgOpacity)
+        hasVisibleText && isFullCover -> Color(0xFF121212).copy(alpha = settings.bgOpacity.coerceAtLeast(0.92f))
+        hasVisibleText -> Color.Black.copy(alpha = settings.bgOpacity)
+        liveTranslateStatusBadge != null -> Color.Black.copy(alpha = settings.bgOpacity.coerceAtLeast(0.55f))
+        else -> Color.Transparent
     }
 
     val boxShape = RoundedCornerShape(if (isFullCover) 10.dp else 12.dp)
@@ -243,7 +269,19 @@ internal fun SubtitleOverlayContent(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (modelStatus is ModelDownloadStatus.Downloading) {
+                    if (liveTranslateStatusBadge != null) {
+                        Text(
+                            text = liveTranslateStatusBadge.first,
+                            color = liveTranslateStatusBadge.second,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .padding(end = 6.dp)
+                        )
+                    } else if (modelStatus is ModelDownloadStatus.Downloading && showDownloadingHint) {
                         Text(
                             text = "⏳ Đang tải model dịch ${modelStatus.language.code.uppercase()}...",
                             color = Color(0xFFFFD54F),
@@ -430,15 +468,35 @@ fun OutlinedSubtitleText(
 ) {
     val density = LocalDensity.current
     val lineHeight = (fontSizeSp * SUBTITLE_LINE_HEIGHT_MULTIPLIER).sp
-    val lineHeightStyle = LineHeightStyle(
-        alignment = LineHeightStyle.Alignment.Center,
-        trim = LineHeightStyle.Trim.None
-    )
+    val lineHeightStyle = remember {
+        LineHeightStyle(
+            alignment = LineHeightStyle.Alignment.Center,
+            trim = LineHeightStyle.Trim.None
+        )
+    }
     val fillAnnotated = remember(spans, color) {
         buildStyledSubtitleString(spans = spans, baseColor = color, alphaScale = 1f)
     }
     if (outlineEnabled) {
-        val strokeWidthPx = 2.1f * density.density
+        val strokeStyle = remember(density.density) {
+            TextStyle(
+                lineHeightStyle = lineHeightStyle,
+                drawStyle = Stroke(
+                    width = 2.1f * density.density,
+                    join = StrokeJoin.Round
+                )
+            )
+        }
+        val fillStyle = remember(density.density, color.alpha) {
+            TextStyle(
+                lineHeightStyle = lineHeightStyle,
+                shadow = Shadow(
+                    color = Color.Black.copy(alpha = (color.alpha * 0.85f).coerceIn(0f, 1f)),
+                    offset = Offset(0f, 1.5f * density.density),
+                    blurRadius = 3f * density.density
+                )
+            )
+        }
         val strokeAnnotated = remember(spans, color) {
             buildStyledSubtitleString(
                 spans = spans,
@@ -453,13 +511,7 @@ fun OutlinedSubtitleText(
                 fontWeight = fontWeight,
                 lineHeight = lineHeight,
                 textAlign = textAlign,
-                style = TextStyle(
-                    lineHeightStyle = lineHeightStyle,
-                    drawStyle = Stroke(
-                        width = strokeWidthPx,
-                        join = StrokeJoin.Round
-                    )
-                ),
+                style = strokeStyle,
                 modifier = Modifier.fillMaxWidth()
             )
             Text(
@@ -469,18 +521,12 @@ fun OutlinedSubtitleText(
                 lineHeight = lineHeight,
                 textAlign = textAlign,
                 onTextLayout = onTextLayout,
-                style = TextStyle(
-                    lineHeightStyle = lineHeightStyle,
-                    shadow = Shadow(
-                        color = Color.Black.copy(alpha = (color.alpha * 0.85f).coerceIn(0f, 1f)),
-                        offset = Offset(0f, 1.5f * density.density),
-                        blurRadius = 3f * density.density
-                    )
-                ),
+                style = fillStyle,
                 modifier = Modifier.fillMaxWidth()
             )
         }
     } else {
+        val plainStyle = remember { TextStyle(lineHeightStyle = lineHeightStyle) }
         Text(
             text = fillAnnotated,
             fontSize = fontSizeSp.sp,
@@ -488,7 +534,7 @@ fun OutlinedSubtitleText(
             lineHeight = lineHeight,
             textAlign = textAlign,
             onTextLayout = onTextLayout,
-            style = TextStyle(lineHeightStyle = lineHeightStyle),
+            style = plainStyle,
             modifier = modifier.fillMaxWidth()
         )
     }

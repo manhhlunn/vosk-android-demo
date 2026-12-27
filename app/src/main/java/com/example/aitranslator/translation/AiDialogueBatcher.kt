@@ -11,6 +11,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Hàng đợi gom lô AI ngữ cảnh dùng chung cho Live Caption và Audio/OCR:
@@ -156,6 +157,7 @@ class AiDialogueBatcher(
     )
 
     private data class HistoryEntry(
+        val key: String,
         val pair: AiContextPair,
         val isAiRefined: Boolean = false
     )
@@ -176,7 +178,7 @@ class AiDialogueBatcher(
     private var isFlushing = false
     private var scheduledFastWait = false
     private var activeDraftEquivalentWords = 0
-    private var generation = 0L
+    private val generation = AtomicLong(0L)
 
     /**
      * Cập nhật câu đang nói dở (chưa kết thúc câu) để tính tổng từ (pending + draft >= triggerWords).
@@ -207,7 +209,7 @@ class AiDialogueBatcher(
 
         val evictedItems = mutableListOf<Pair<String, String>>()
         queueMutex.withLock {
-            val idx = dialogueHistory.indexOfFirst { normalizeCacheKey(it.pair.sourceText) == key }
+            val idx = dialogueHistory.indexOfFirst { it.key == key }
             if (idx >= 0) {
                 val existingEntry = dialogueHistory[idx]
                 // Không để bản dịch nháp ghi đè ngược lên bản đã được AI tinh chỉnh trong lịch sử ngữ cảnh
@@ -219,6 +221,7 @@ class AiDialogueBatcher(
                 }
                 if (shouldUpdate) {
                     dialogueHistory[idx] = HistoryEntry(
+                        key = key,
                         pair = AiContextPair(cleanSource, currentVi),
                         isAiRefined = existingEntry.isAiRefined || alreadyRefined
                     )
@@ -226,6 +229,7 @@ class AiDialogueBatcher(
             } else {
                 dialogueHistory.add(
                     HistoryEntry(
+                        key = key,
                         pair = AiContextPair(cleanSource, currentVi),
                         isAiRefined = alreadyRefined
                     )
@@ -319,7 +323,7 @@ class AiDialogueBatcher(
             if (isFlushing || pendingBatch.isEmpty() || !isActive()) return
             isFlushing = true
             scheduledFastWait = false
-            batchGeneration = generation
+            batchGeneration = generation.get()
 
             val cfg = batchConfigProvider()
             val takeSize = cfg.batchSize.coerceAtLeast(1)
@@ -350,12 +354,11 @@ class AiDialogueBatcher(
                     val (key, item) = pair
                     var shouldEmit = false
                     queueMutex.withLock {
-                        if (batchGeneration == generation && streamedIds.add(id)) {
-                            val hIdx = dialogueHistory.indexOfFirst {
-                                normalizeCacheKey(it.pair.sourceText) == key
-                            }
+                        if (batchGeneration == generation.get() && streamedIds.add(id)) {
+                            val hIdx = dialogueHistory.indexOfFirst { it.key == key }
                             if (hIdx >= 0) {
                                 dialogueHistory[hIdx] = HistoryEntry(
+                                    key = key,
                                     pair = AiContextPair(item.sourceText, aiVi),
                                     isAiRefined = true
                                 )
@@ -414,7 +417,7 @@ class AiDialogueBatcher(
             var staleGeneration = false
 
             queueMutex.withLock {
-                if (batchGeneration != generation) {
+                if (batchGeneration != generation.get()) {
                     staleGeneration = true
                 } else {
                     when (result) {
@@ -424,11 +427,10 @@ class AiDialogueBatcher(
                                 if (id in streamedIds) return@forEach
                                 val pair = batchSnapshot.getOrNull(id) ?: return@forEach
                                 val (key, item) = pair
-                                val hIdx = dialogueHistory.indexOfFirst {
-                                    normalizeCacheKey(it.pair.sourceText) == key
-                                }
+                                val hIdx = dialogueHistory.indexOfFirst { it.key == key }
                                 if (hIdx >= 0) {
                                     dialogueHistory[hIdx] = HistoryEntry(
+                                        key = key,
                                         pair = AiContextPair(item.sourceText, aiVi),
                                         isAiRefined = true
                                     )
@@ -505,7 +507,7 @@ class AiDialogueBatcher(
         } finally {
             withContext(NonCancellable) {
                 queueMutex.withLock {
-                    if (batchGeneration == generation) {
+                    if (batchGeneration == generation.get()) {
                         inFlightKeys.removeAll(batchKeySet)
                     }
                     isFlushing = false
@@ -522,10 +524,11 @@ class AiDialogueBatcher(
         if (items.isEmpty()) return
         queueMutex.withLock {
             for (item in items) {
-                val hIdx = dialogueHistory.indexOfFirst { normalizeCacheKey(it.pair.sourceText) == item.key }
+                val hIdx = dialogueHistory.indexOfFirst { it.key == item.key }
                 if (hIdx >= 0) {
                     val isAi = item.engineTag != "GOOGLE_HTTP_FALLBACK"
                     dialogueHistory[hIdx] = HistoryEntry(
+                        key = item.key,
                         pair = AiContextPair(item.sourceText, item.translated),
                         isAiRefined = dialogueHistory[hIdx].isAiRefined || isAi
                     )
@@ -539,9 +542,14 @@ class AiDialogueBatcher(
         timerJob = null
     }
 
+    fun invalidateGeneration() {
+        generation.incrementAndGet()
+        cancelTimer()
+    }
+
     suspend fun clear() {
         queueMutex.withLock {
-            generation++
+            generation.incrementAndGet()
             timerJob?.cancel()
             timerJob = null
             scheduledFastWait = false

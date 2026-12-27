@@ -10,7 +10,8 @@ import org.vosk.Model
 import org.vosk.Recognizer
 import org.vosk.android.StorageService
 
-class VoskSttManager(private val context: Context) {
+class VoskSttManager(context: Context) {
+    private val appContext: Context = context.applicationContext
     companion object {
         private const val MAX_PARTIAL_WORDS = 16
         private const val MAX_PARTIAL_CJK_CHARS = 28
@@ -49,7 +50,7 @@ class VoskSttManager(private val context: Context) {
         if (BuildConfig.DEBUG) {
             Log.d("AITranslator", "Initializing Vosk model: $modelName")
         }
-        stop()
+        stop(emitFinal = false)
 
         val myGen = synchronized(lock) {
             isClosed = false
@@ -57,7 +58,7 @@ class VoskSttManager(private val context: Context) {
         }
 
         StorageService.unpack(
-            context,
+            appContext,
             modelName,
             modelName,
             { m: Model ->
@@ -146,20 +147,22 @@ class VoskSttManager(private val context: Context) {
         }
     }
 
-    fun stop() {
+    fun stop(emitFinal: Boolean = true) {
         synchronized(lock) {
             isClosed = true
             loadGeneration++
             lastEmittedPartial = ""
             recognizer?.let { rec ->
                 try {
-                    val raw = rec.finalResult
-                    val finalRes = extractText(raw)
-                    if (finalRes.isNotBlank()) {
-                        if (BuildConfig.DEBUG) {
-                            Log.d("AITranslator", "Vosk Last Final: $finalRes (raw: $raw)")
+                    if (emitFinal) {
+                        val raw = rec.finalResult
+                        val finalRes = extractText(raw)
+                        if (finalRes.isNotBlank()) {
+                            if (BuildConfig.DEBUG) {
+                                Log.d("AITranslator", "Vosk Last Final: $finalRes (raw: $raw)")
+                            }
+                            _sttState.tryEmit(SttResult.Final(finalRes))
                         }
-                        _sttState.tryEmit(SttResult.Final(finalRes))
                     }
                 } catch (e: Exception) {
                     Log.e("AITranslator", "Error getting finalResult on stop", e)
@@ -182,8 +185,18 @@ class VoskSttManager(private val context: Context) {
         }
     }
 
-    private fun extractText(jsonStr: String): String {
+    internal fun extractText(jsonStr: String): String {
         if (jsonStr.isBlank()) return ""
+        // Fast-path tránh cấp phát JSONObject ~10 lần/giây khi Vosk trả kết quả rỗng lúc im lặng
+        if (
+            jsonStr.length <= 36 &&
+            (jsonStr.contains("\"partial\" : \"\"") ||
+                jsonStr.contains("\"partial\":\"\"") ||
+                jsonStr.contains("\"text\" : \"\"") ||
+                jsonStr.contains("\"text\":\"\""))
+        ) {
+            return ""
+        }
         return try {
             val json = org.json.JSONObject(jsonStr)
             when {

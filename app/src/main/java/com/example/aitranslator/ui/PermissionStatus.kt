@@ -27,7 +27,7 @@ internal enum class AppPermissionType(
     ),
     AUDIO(
         label = "Micro (Audio)",
-        modeUsageHint = "Bắt buộc cho chế độ Audio để thu âm thanh nội bộ"
+        modeUsageHint = "Bắt buộc cho chế độ Audio & Live Translate để thu âm thanh nội bộ"
     ),
     NOTIFICATION(
         label = "Thông báo",
@@ -50,7 +50,8 @@ data class AppPermissionStatus(
     }
 
     internal fun requiredFor(mode: TranslationMode): List<AppPermissionType> = when (mode) {
-        TranslationMode.AUDIO -> listOf(
+        TranslationMode.AUDIO,
+        TranslationMode.LIVE_TRANSLATE -> listOf(
             AppPermissionType.OVERLAY,
             AppPermissionType.AUDIO,
             AppPermissionType.NOTIFICATION

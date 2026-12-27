@@ -372,6 +372,7 @@ class LiveCaptionCoordinator internal constructor(
     private val pendingGoogleJobs = ConcurrentHashMap<String, Job>()
     private val historyStateMutex = Mutex()
     private val overlayDisplayMutex = Mutex()
+    private val jobStateLock = Any()
     private val languageGeneration = AtomicLong(0L)
     private val historyEpoch = AtomicLong(0L)
 
@@ -386,6 +387,7 @@ class LiveCaptionCoordinator internal constructor(
 
     private suspend fun handleKeysSettledWithoutAi(keys: Set<String>) {
         if (!isLiveCaptionActive() || keys.isEmpty()) return
+        val gen = languageGeneration.get()
         for (key in keys) {
             val cached = liveCaptionLineCache.get(key)
             if (cached != null && !cached.isSettled) {
@@ -406,6 +408,7 @@ class LiveCaptionCoordinator internal constructor(
         val emergencyTranslations = HashMap<String, String>()
         for (entry in missingEntries) {
             val fallbackVi = translationPipeline.translateFast(entry.source)
+            if (gen != languageGeneration.get()) return
             if (!fallbackVi.isNullOrBlank()) {
                 emergencyTranslations[entry.key] = fallbackVi
                 liveCaptionLineCache.put(
@@ -415,6 +418,7 @@ class LiveCaptionCoordinator internal constructor(
             }
         }
 
+        if (gen != languageGeneration.get()) return
         var updatedVisible = false
         historyStateMutex.withLock {
             committedHistory = committedHistory.map { entry ->
@@ -428,7 +432,7 @@ class LiveCaptionCoordinator internal constructor(
                 }
             }
         }
-        if (updatedVisible && isLiveCaptionActive()) {
+        if (updatedVisible && isLiveCaptionActive() && gen == languageGeneration.get()) {
             refreshOverlay()
         }
     }
@@ -486,8 +490,33 @@ class LiveCaptionCoordinator internal constructor(
     private var liveCaptionTranslationJob: Job? = null
     private var lastDisplayedSegments: List<SubtitleDisplaySegment> = emptyList()
     private var lastDisplayedHasDraft: Boolean = false
+
+    @Volatile
     private var lastDraftSourceLine: String = ""
+
+    @Volatile
     private var firstPendingDraftTimeMs: Long = 0L
+
+    private fun replaceTranslationJob(block: suspend () -> Unit) {
+        synchronized(jobStateLock) {
+            liveCaptionTranslationJob?.cancel()
+            liveCaptionTranslationJob = scope.launch { block() }
+        }
+    }
+
+    private fun cancelTranslationJob() {
+        synchronized(jobStateLock) {
+            liveCaptionTranslationJob?.cancel()
+            liveCaptionTranslationJob = null
+        }
+    }
+
+    private fun cancelAutoClearJob() {
+        synchronized(jobStateLock) {
+            liveCaptionAutoClearJob?.cancel()
+            liveCaptionAutoClearJob = null
+        }
+    }
 
     private fun hydrateHistoryEntries(entries: List<RollingEntry>): List<RollingEntry> =
         entries.map { entry ->
@@ -531,8 +560,8 @@ class LiveCaptionCoordinator internal constructor(
                 Log.d(TAG, "LiveCaption hidden/closed: xóa phụ đề floating window")
             }
             LiveCaptionLogger.logOverlayCleared("LiveCaption đóng / isVisible=false")
-            liveCaptionAutoClearJob?.cancel()
-            liveCaptionTranslationJob?.cancel()
+            cancelAutoClearJob()
+            cancelTranslationJob()
             translationPipeline.updateAiActiveDraft(null)
             lastDraftSourceLine = ""
             firstPendingDraftTimeMs = 0L
@@ -554,23 +583,26 @@ class LiveCaptionCoordinator internal constructor(
         val text = captionData.text.trim()
         if (text.isEmpty()) return
 
-        liveCaptionAutoClearJob?.cancel()
-        liveCaptionAutoClearJob = scope.launch {
-            delay(AUTO_CLEAR_DELAY_MS)
-            LiveCaptionLogger.logOverlayCleared("Im lặng không có phụ đề mới")
-            translationPipeline.updateAiActiveDraft(null)
-            lastDraftSourceLine = ""
-            firstPendingDraftTimeMs = 0L
-            clearHistoryStateLockedAndBumpEpoch()
-            overlayDisplayMutex.withLock {
-                lastDisplayedSegments = emptyList()
-                lastDisplayedHasDraft = false
-                translationPipeline.updateDirectSubtitle(
-                    "",
-                    hasDraftLastLine = false,
-                    reason = "LIVE_CAPTION_HIDDEN",
-                    segments = emptyList()
-                )
+        synchronized(jobStateLock) {
+            liveCaptionAutoClearJob?.cancel()
+            liveCaptionAutoClearJob = scope.launch {
+                delay(AUTO_CLEAR_DELAY_MS)
+                LiveCaptionLogger.logOverlayCleared("Im lặng không có phụ đề mới")
+                cancelTranslationJob()
+                translationPipeline.updateAiActiveDraft(null)
+                lastDraftSourceLine = ""
+                firstPendingDraftTimeMs = 0L
+                clearHistoryStateLockedAndBumpEpoch()
+                overlayDisplayMutex.withLock {
+                    lastDisplayedSegments = emptyList()
+                    lastDisplayedHasDraft = false
+                    translationPipeline.updateDirectSubtitle(
+                        "",
+                        hasDraftLastLine = false,
+                        reason = "LIVE_CAPTION_HIDDEN",
+                        segments = emptyList()
+                    )
+                }
             }
         }
 
@@ -658,9 +690,8 @@ class LiveCaptionCoordinator internal constructor(
                 .mapIndexed { idx, entry -> idx to entry.source }
 
             if (needFastForTrivial.isNotEmpty()) {
-                liveCaptionTranslationJob?.cancel()
-                liveCaptionTranslationJob = scope.launch {
-                    if (gen != languageGeneration.get()) return@launch
+                replaceTranslationJob {
+                    if (gen != languageGeneration.get()) return@replaceTranslationJob
                     val needGoogleFallback = mutableListOf<Pair<Int, String>>()
                     val fallbackLock = Mutex()
                     coroutineScope {
@@ -673,11 +704,11 @@ class LiveCaptionCoordinator internal constructor(
                             }
                         }.awaitAll()
                     }
-                    if (gen != languageGeneration.get()) return@launch
+                    if (gen != languageGeneration.get()) return@replaceTranslationJob
                     if (needGoogleFallback.isNotEmpty()) {
                         val sortedMissing = needGoogleFallback.sortedBy { it.first }
                         val batchResults = translationPipeline.translateAccurateBatch(sortedMissing.map { it.second })
-                        if (gen != languageGeneration.get()) return@launch
+                        if (gen != languageGeneration.get()) return@replaceTranslationJob
                         sortedMissing.forEachIndexed { batchIdx, (_, line) ->
                             val translated = batchResults[batchIdx] ?: translationPipeline.translateAccurate(line)
                             if (!translated.isNullOrBlank()) {
@@ -767,8 +798,7 @@ class LiveCaptionCoordinator internal constructor(
 
             val gen = languageGeneration.get()
             val waitForFastGoogle = settings.movieMode && !skipDebounce
-            liveCaptionTranslationJob?.cancel()
-            liveCaptionTranslationJob = scope.launch {
+            replaceTranslationJob {
                 val debounceMs = when {
                     skipDebounce -> 0L
                     !settings.movieMode -> 60L
@@ -780,18 +810,20 @@ class LiveCaptionCoordinator internal constructor(
                             MOVIE_DRAFT_DEBOUNCE_LATIN_MS
                         }
                         val now = clockMs()
-                        if (firstPendingDraftTimeMs == 0L) {
-                            firstPendingDraftTimeMs = now
-                            baseMs
-                        } else {
-                            val elapsed = (now - firstPendingDraftTimeMs).coerceAtLeast(0L)
-                            val remainingCap = (MOVIE_DRAFT_MAX_WAIT_MS - elapsed).coerceAtLeast(0L)
-                            minOf(baseMs, remainingCap)
+                        synchronized(jobStateLock) {
+                            if (firstPendingDraftTimeMs == 0L) {
+                                firstPendingDraftTimeMs = now
+                                baseMs
+                            } else {
+                                val elapsed = (now - firstPendingDraftTimeMs).coerceAtLeast(0L)
+                                val remainingCap = (MOVIE_DRAFT_MAX_WAIT_MS - elapsed).coerceAtLeast(0L)
+                                minOf(baseMs, remainingCap)
+                            }
                         }
                     }
                 }
                 if (debounceMs > 0L) delay(debounceMs)
-                if (gen != languageGeneration.get()) return@launch
+                if (gen != languageGeneration.get()) return@replaceTranslationJob
 
                 // Dịch nhanh song song bằng ML Kit (và gom batch Google HTTP cho các dòng ML Kit chưa dịch được)
                 val needGoogleFallback = mutableListOf<Pair<Int, String>>()
@@ -807,7 +839,7 @@ class LiveCaptionCoordinator internal constructor(
                         }
                     }.awaitAll()
                 }
-                if (gen != languageGeneration.get()) return@launch
+                if (gen != languageGeneration.get()) return@replaceTranslationJob
 
                 // Gọi Google HTTP theo batch (1 request duy nhất cho nhiều dòng) để tận dụng ngữ cảnh
                 if (needGoogleFallback.isNotEmpty()) {
@@ -816,11 +848,11 @@ class LiveCaptionCoordinator internal constructor(
                     val t0 = clockMs()
                     val batchResults = translationPipeline.translateAccurateBatch(missingTexts)
                     val duration = (clockMs() - t0).coerceAtLeast(0L)
-                    if (gen != languageGeneration.get()) return@launch
+                    if (gen != languageGeneration.get()) return@replaceTranslationJob
 
                     sortedMissing.forEachIndexed { batchIdx, (origIdx, line) ->
                         val translated = batchResults[batchIdx] ?: translationPipeline.translateAccurate(line)
-                        if (gen != languageGeneration.get()) return@launch
+                        if (gen != languageGeneration.get()) return@replaceTranslationJob
                         if (!translated.isNullOrBlank()) {
                             val key = normalizeCacheKey(line)
                             val willCache = isCacheWorthy(line, origIdx, linesToProcess.size)
@@ -1079,8 +1111,8 @@ class LiveCaptionCoordinator internal constructor(
     }
 
     fun cancelActiveJobs() {
-        liveCaptionAutoClearJob?.cancel()
-        liveCaptionTranslationJob?.cancel()
+        cancelAutoClearJob()
+        cancelTranslationJob()
         translationPipeline.cancelAiBatchTimer()
         historyEpoch.incrementAndGet()
         lastDraftSourceLine = ""
@@ -1102,7 +1134,9 @@ class LiveCaptionCoordinator internal constructor(
     fun clearLanguageState() {
         languageGeneration.incrementAndGet()
         historyEpoch.incrementAndGet()
-        liveCaptionTranslationJob?.cancel()
+        cancelAutoClearJob()
+        cancelTranslationJob()
+        translationPipeline.invalidateAiBatcherSync()
         liveCaptionLineCache.evictAll()
         draftLineCache.evictAll()
         pendingGoogleJobs.values.forEach { it.cancel() }

@@ -16,12 +16,15 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import com.example.aitranslator.livecaption.LiveCaptionSystemController
 import com.example.aitranslator.overlay.SubtitleOverlayService
 import com.example.aitranslator.settings.SettingsRepository
 import com.example.aitranslator.settings.TranslationMode
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -35,11 +38,12 @@ class MainActivity : ComponentActivity() {
     ) { grants ->
         refreshPermissionStatus()
         val mode = SettingsRepository.settings.value.translationMode
-        if (mode == TranslationMode.AUDIO) {
+        if (mode == TranslationMode.AUDIO || mode == TranslationMode.LIVE_TRANSLATE) {
             val audioGranted = grants[Manifest.permission.RECORD_AUDIO] == true ||
                 ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
             if (!audioGranted) {
-                permissionNoticeState.value = "Cần cấp quyền Micro (RECORD_AUDIO) để thu âm thanh nội bộ hệ thống trong chế độ AUDIO."
+                permissionNoticeState.value =
+                    "Cần cấp quyền Micro (RECORD_AUDIO) để thu âm thanh nội bộ hệ thống trong chế độ ${mode.displayName}."
                 return@registerForActivityResult
             }
         }
@@ -79,10 +83,12 @@ class MainActivity : ComponentActivity() {
         SettingsRepository.init(applicationContext)
         refreshPermissionStatus()
         lifecycleScope.launch {
-            SubtitleOverlayService.isRunning.collect {
-                // Đợi hệ thống cập nhật Settings.Secure sau khi tự bật/tắt Accessibility rồi làm mới UI quyền
-                delay(250L)
-                refreshPermissionStatus()
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                SubtitleOverlayService.isRunning.collectLatest {
+                    // Đợi hệ thống cập nhật Settings.Secure sau khi tự bật/tắt Accessibility rồi làm mới UI quyền
+                    delay(250L)
+                    refreshPermissionStatus()
+                }
             }
         }
         setContent {
@@ -150,20 +156,39 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun stopTranslation() {
-        val intent = Intent(this, SubtitleOverlayService::class.java).apply {
-            action = SubtitleOverlayService.ACTION_STOP
+        stopService(Intent(this, SubtitleOverlayService::class.java))
+    }
+
+    private fun validateModePrerequisites(mode: TranslationMode): Boolean {
+        if (mode == TranslationMode.AUDIO && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            permissionNoticeState.value = "Chế độ Audio thu âm nội bộ yêu cầu Android 10 trở lên."
+            return false
         }
-        startService(intent)
+        if (mode == TranslationMode.LIVE_TRANSLATE) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                permissionNoticeState.value = "Chế độ Live Translate thu âm nội bộ yêu cầu Android 10 trở lên."
+                return false
+            }
+            if (SettingsRepository.settings.value.effectiveGeminiApiKeys.isEmpty()) {
+                permissionNoticeState.value =
+                    "Chế độ Live Translate cần ít nhất 1 Gemini API Key.\n\nHãy mở tab Phim & AI để thêm API Key rồi thử lại."
+                return false
+            }
+        }
+        return true
     }
 
     private fun startTranslation(mode: TranslationMode) {
+        if (!validateModePrerequisites(mode)) {
+            return
+        }
         val missingPermissions = mutableListOf<String>()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                 missingPermissions.add(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
-        if (mode == TranslationMode.AUDIO) {
+        if (mode == TranslationMode.AUDIO || mode == TranslationMode.LIVE_TRANSLATE) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                 missingPermissions.add(Manifest.permission.RECORD_AUDIO)
             }
@@ -182,11 +207,14 @@ class MainActivity : ComponentActivity() {
         }
 
         val currentSettings = SettingsRepository.settings.value
+        if (!validateModePrerequisites(mode)) {
+            return
+        }
         if (mode == TranslationMode.LIVE_CAPTION) {
-            if (LiveCaptionSystemController.hasWriteSecureSettings(this)) {
-                LiveCaptionSystemController.onStartLiveCaptionSession(this)
-                refreshPermissionStatus()
-            } else if (!PermissionStatusChecker.isAccessibilityServiceEnabled(this)) {
+            if (
+                !LiveCaptionSystemController.hasWriteSecureSettings(this) &&
+                !PermissionStatusChecker.isAccessibilityServiceEnabled(this)
+            ) {
                 permissionNoticeState.value =
                     "Chưa bật quyền Accessibility cho Live Caption.\n\nBạn có thể bật thủ công trong Cài đặt → Hỗ trợ tiếp cận, hoặc cấp WRITE_SECURE_SETTINGS 1 lần qua ADB (xem tab Quyền) để app tự động bật/tắt cả Accessibility và Live Caption của máy."
                 startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))

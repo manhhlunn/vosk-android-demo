@@ -56,6 +56,7 @@ import com.example.aitranslator.translation.LocalLlmRefiner
 import com.example.aitranslator.translation.LocalModelManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -271,9 +272,17 @@ internal fun MainScreen(
                     localModelLabel = activeLocalModelLabel,
                     missingPermissions = missingRequiredPermissions,
                     onStartTranslation = { mode ->
-                        sampleTestJob?.cancel()
-                        sampleTestJob = null
-                        onStartTranslation(mode)
+                        val runningTest = sampleTestJob
+                        if (runningTest != null && runningTest.isActive) {
+                            coroutineScope.launch {
+                                runningTest.cancelAndJoin()
+                                sampleTestJob = null
+                                onStartTranslation(mode)
+                            }
+                        } else {
+                            sampleTestJob = null
+                            onStartTranslation(mode)
+                        }
                     },
                     onStopTranslation = onStopTranslation,
                     onNavigateToTab = { target -> selectedTab = target }
@@ -333,8 +342,13 @@ internal fun MainScreen(
                             quotaReportsByFingerprint = reports.associateBy { it.keyFingerprint }
                             val okCount = reports.count { it.status == GeminiKeyProbeStatus.AVAILABLE }
                             val latest = SettingsRepository.settings.value
+                            val usageText = if (latest.aiDailyLimit > 0) {
+                                "Tổng hạn mức app còn ${latest.totalAiRemainingToday}/${latest.totalAiDailyCapacity} lượt."
+                            } else {
+                                "Đã dùng hôm nay: ${latest.aiCallsToday} lượt (tự đổi key khi 429)."
+                            }
                             quotaCheckSummary =
-                                "Đã kiểm tra ${reports.size} key ($modelId): $okCount/${reports.size} sẵn sàng · Tổng hạn mức app còn ${latest.totalAiRemainingToday}/${latest.totalAiDailyCapacity} lượt."
+                                "Đã kiểm tra ${reports.size} key ($modelId): $okCount/${reports.size} sẵn sàng · $usageText"
                         }
                     },
                     onOpenAiStudioRateLimits = {
