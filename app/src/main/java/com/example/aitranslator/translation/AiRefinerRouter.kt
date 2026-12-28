@@ -175,8 +175,19 @@ class AiRefinerRouter(
         if (!local.hasReadyModelFile()) return
 
         _activeBackend.value = ActiveAiBackend.LOCAL_LOADING
-        val ok = local.warmUp()
-        _activeBackend.value = if (ok) ActiveAiBackend.LOCAL_READY else ActiveAiBackend.NONE
+        try {
+            val ok = local.warmUp()
+            _activeBackend.value = if (ok) ActiveAiBackend.LOCAL_READY else ActiveAiBackend.NONE
+        } catch (e: Throwable) {
+            if (_activeBackend.value == ActiveAiBackend.LOCAL_LOADING) {
+                _activeBackend.value = if (local.runtimeStatus.value is LocalLlmRuntimeStatus.Ready) {
+                    ActiveAiBackend.LOCAL_READY
+                } else {
+                    ActiveAiBackend.NONE
+                }
+            }
+            throw e
+        }
     }
 
     suspend fun unloadLocal() {
@@ -202,7 +213,18 @@ class AiRefinerRouter(
         if (local.runtimeStatus.value !is LocalLlmRuntimeStatus.Ready) {
             _activeBackend.value = ActiveAiBackend.LOCAL_LOADING
         }
-        val res = local.refineDialogueBatch(context, targets, sourceLanguage, onPartialResult)
+        val res = try {
+            local.refineDialogueBatch(context, targets, sourceLanguage, onPartialResult)
+        } catch (e: Throwable) {
+            if (_activeBackend.value == ActiveAiBackend.LOCAL_LOADING) {
+                _activeBackend.value = if (local.runtimeStatus.value is LocalLlmRuntimeStatus.Ready) {
+                    if (isFallback) ActiveAiBackend.LOCAL_FALLBACK else ActiveAiBackend.LOCAL_READY
+                } else {
+                    ActiveAiBackend.NONE
+                }
+            }
+            throw e
+        }
         when (res) {
             is AiRefineResult.Success -> {
                 _activeBackend.value = if (isFallback) {

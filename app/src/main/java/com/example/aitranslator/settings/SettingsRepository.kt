@@ -241,6 +241,16 @@ object SettingsRepository {
         val appContext = context.applicationContext
         val p = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val sp = appContext.getSharedPreferences(SECRETS_PREFS_NAME, Context.MODE_PRIVATE)
+        initWithPreferencesLocked(p, sp)
+    }
+
+    @Synchronized
+    internal fun initForTest(mainPrefs: SharedPreferences, secretsPrefs: SharedPreferences) {
+        resetForTest()
+        initWithPreferencesLocked(mainPrefs, secretsPrefs)
+    }
+
+    private fun initWithPreferencesLocked(p: SharedPreferences, sp: SharedPreferences) {
         prefs = p
         secretPrefs = sp
 
@@ -448,7 +458,6 @@ object SettingsRepository {
             putInt("ocrHeight", newSettings.ocrHeight)
             putBoolean("movieMode", newSettings.movieMode)
             putString("movieGenreCode", newSettings.movieGenreCode)
-            putString("movieContextNote", newSettings.movieContextNote)
             putInt("geminiTriggerWords", newSettings.geminiTriggerWords.coerceIn(6, 30))
             putInt("geminiBatchSize", newSettings.geminiBatchSize.coerceIn(2, 6))
             putLong("geminiIdleFlushMs", newSettings.geminiIdleFlushMs.coerceIn(500L, 3_000L))

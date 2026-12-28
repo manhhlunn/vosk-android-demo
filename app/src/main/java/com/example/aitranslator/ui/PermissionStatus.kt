@@ -116,6 +116,17 @@ internal object PermissionStatusChecker {
             if (matched) return true
         }
 
+        val masterEnabled = try {
+            Settings.Secure.getInt(
+                context.contentResolver,
+                Settings.Secure.ACCESSIBILITY_ENABLED,
+                0
+            ) == 1
+        } catch (_: Exception) {
+            false
+        }
+        if (!masterEnabled) return false
+
         val enabledSetting = try {
             Settings.Secure.getString(
                 context.contentResolver,
@@ -124,15 +135,21 @@ internal object PermissionStatusChecker {
         } catch (_: Exception) {
             null
         }
-        return matchesEnabledAccessibilitySetting(enabledSetting, expectedPackage, expectedClass)
+        return matchesEnabledAccessibilitySetting(
+            enabledServicesSetting = enabledSetting,
+            expectedPackage = expectedPackage,
+            expectedClass = expectedClass,
+            accessibilityMasterEnabled = masterEnabled
+        )
     }
 
     internal fun matchesEnabledAccessibilitySetting(
         enabledServicesSetting: String?,
         expectedPackage: String,
-        expectedClass: String
+        expectedClass: String,
+        accessibilityMasterEnabled: Boolean = true
     ): Boolean {
-        if (enabledServicesSetting.isNullOrBlank()) return false
+        if (!accessibilityMasterEnabled || enabledServicesSetting.isNullOrBlank()) return false
         val shortClass = if (expectedClass.startsWith("$expectedPackage.")) {
             expectedClass.removePrefix(expectedPackage)
         } else {

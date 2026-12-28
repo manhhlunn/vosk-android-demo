@@ -10,6 +10,8 @@ import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 import kotlin.math.abs
@@ -23,9 +25,11 @@ internal sealed class OcrFilterAction {
 internal class OcrTextFilter(private val blankFramesToClear: Int = 2) {
     private var lastText: String = ""
     private var consecutiveBlankFrames: Int = 0
+    private var hasEmittedText = false
 
     @Synchronized
     fun reset() {
+        // Xóa bộ nhớ chống trùng nhưng vẫn cho phép khung trống xóa dòng đã phát.
         lastText = ""
         consecutiveBlankFrames = 0
     }
@@ -37,7 +41,8 @@ internal class OcrTextFilter(private val blankFramesToClear: Int = 2) {
 
         if (text.isBlank()) {
             consecutiveBlankFrames++
-            if (consecutiveBlankFrames >= blankFramesToClear && lastText.isNotEmpty()) {
+            if (consecutiveBlankFrames >= blankFramesToClear && hasEmittedText) {
+                hasEmittedText = false
                 lastText = ""
                 return OcrFilterAction.ClearOverlay
             }
@@ -46,10 +51,20 @@ internal class OcrTextFilter(private val blankFramesToClear: Int = 2) {
 
         consecutiveBlankFrames = 0
         if (text == lastText) return OcrFilterAction.Ignore
+        hasEmittedText = true
 
         val prev = lastText
-        val isAppend = prev.isNotEmpty() && (text.startsWith(prev) || prev.startsWith(text))
-        if (prev.isEmpty() || isAppend) {
+        val isMeaningfulAppend = if (prev.isNotEmpty() && text.startsWith(prev)) {
+            val added = text.substring(prev.length)
+            val addedRatio = added.length.toFloat() / text.length
+            val addedWordBoundary = usesSpaceSeparatedWords &&
+                added.any { it.isWhitespace() } &&
+                added.any { it.isLetterOrDigit() }
+            added.length >= 3 || addedRatio > 0.15f || addedWordBoundary
+        } else {
+            false
+        }
+        if (prev.isEmpty() || isMeaningfulAppend) {
             lastText = text
             return OcrFilterAction.Emit(text)
         }
@@ -97,27 +112,26 @@ internal class OcrTextFilter(private val blankFramesToClear: Int = 2) {
 class OcrManager(initialLanguage: SourceLanguage = SourceLanguage.ENGLISH) {
     private class ManagedRecognizer(
         val recognizer: TextRecognizer,
-        val language: SourceLanguage,
-        val generation: Long
+        val language: SourceLanguage
     ) {
         var inFlight: Int = 0
         var closeRequested: Boolean = false
     }
 
     private val recognizerLock = Any()
+    private val listenerExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "OcrListenerThread").apply { isDaemon = true }
+    }
 
-    @Volatile
-    private var currentLanguage: SourceLanguage = initialLanguage
-    private var generationCounter: Long = 0L
-    private var activeManaged: ManagedRecognizer = ManagedRecognizer(
+    private val activeManaged: ManagedRecognizer = ManagedRecognizer(
         recognizer = createRecognizer(initialLanguage),
-        language = initialLanguage,
-        generation = 0L
+        language = initialLanguage
     )
     private var isClosed = false
 
     private val isProcessing = AtomicBoolean(false)
     private val textFilter = OcrTextFilter(blankFramesToClear = 2)
+    private var regionGeneration = 0L
 
     private fun createRecognizer(language: SourceLanguage): TextRecognizer {
         return when (language) {
@@ -137,34 +151,15 @@ class OcrManager(initialLanguage: SourceLanguage = SourceLanguage.ENGLISH) {
             try {
                 managed.recognizer.close()
             } catch (_: Exception) {}
+            listenerExecutor.shutdown()
         }
-    }
-
-    fun updateLanguage(language: SourceLanguage) {
-        val toCloseNow: TextRecognizer?
-        synchronized(recognizerLock) {
-            if (isClosed || currentLanguage == language) return
-            currentLanguage = language
-            val old = activeManaged
-            old.closeRequested = true
-            toCloseNow = if (old.inFlight == 0) old.recognizer else null
-            val nextGen = ++generationCounter
-            activeManaged = ManagedRecognizer(
-                recognizer = createRecognizer(language),
-                language = language,
-                generation = nextGen
-            )
-            textFilter.reset()
-        }
-        try {
-            toCloseNow?.close()
-        } catch (_: Exception) {}
     }
 
     fun isBusy(): Boolean = isProcessing.get()
 
-    fun resetLastText() {
+    fun beginRegion(): Long = synchronized(recognizerLock) {
         textFilter.reset()
+        ++regionGeneration
     }
 
     /**
@@ -172,6 +167,7 @@ class OcrManager(initialLanguage: SourceLanguage = SourceLanguage.ENGLISH) {
      */
     fun processCroppedBitmap(
         cropped: Bitmap,
+        region: Long,
         onBlank: () -> Unit = {},
         onResult: (String) -> Unit
     ) {
@@ -182,7 +178,7 @@ class OcrManager(initialLanguage: SourceLanguage = SourceLanguage.ENGLISH) {
         }
 
         val managed: ManagedRecognizer? = synchronized(recognizerLock) {
-            if (isClosed) {
+            if (isClosed || region != regionGeneration) {
                 null
             } else {
                 activeManaged.also { it.inFlight++ }
@@ -197,9 +193,9 @@ class OcrManager(initialLanguage: SourceLanguage = SourceLanguage.ENGLISH) {
         try {
             val image = InputImage.fromBitmap(cropped, 0)
             managed.recognizer.process(image)
-                .addOnSuccessListener { visionText ->
+                .addOnSuccessListener(listenerExecutor) { visionText ->
                     val stillValid = synchronized(recognizerLock) {
-                        !isClosed && managed.generation == generationCounter
+                        !isClosed && region == regionGeneration
                     }
                     if (!stillValid) return@addOnSuccessListener
                     when (val action = textFilter.onRecognized(visionText.text, managed.language.usesSpaceSeparatedWords)) {
@@ -213,10 +209,10 @@ class OcrManager(initialLanguage: SourceLanguage = SourceLanguage.ENGLISH) {
                         OcrFilterAction.Ignore -> {}
                     }
                 }
-                .addOnFailureListener { e ->
+                .addOnFailureListener(listenerExecutor) { e ->
                     Log.e("AITranslator", "OCR Failed", e)
                 }
-                .addOnCompleteListener {
+                .addOnCompleteListener(listenerExecutor) {
                     if (!cropped.isRecycled) {
                         cropped.recycle()
                     }
@@ -241,8 +237,11 @@ class OcrManager(initialLanguage: SourceLanguage = SourceLanguage.ENGLISH) {
             activeManaged.closeRequested = true
             toCloseNow = if (activeManaged.inFlight == 0) activeManaged.recognizer else null
         }
-        try {
-            toCloseNow?.close()
-        } catch (_: Exception) {}
+        if (toCloseNow != null) {
+            try {
+                toCloseNow.close()
+            } catch (_: Exception) {}
+            listenerExecutor.shutdown()
+        }
     }
 }

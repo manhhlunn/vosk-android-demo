@@ -9,10 +9,13 @@ import android.util.Log
 import androidx.annotation.RequiresApi
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Quản lý thu âm nội bộ từ hệ thống (Internal Audio Capture)
@@ -23,8 +26,10 @@ class AudioCaptureManager(
     private val config: AudioPlaybackCaptureConfiguration,
     val sampleRate: Int = 16000
 ) {
+    private val lifecycleLock = Any()
     private val releaseLock = Any()
     private var recorder: AudioRecord? = null
+    private var recorderReleased: AtomicBoolean? = null
 
     private val chunkDurationMs = 100
     private val chunkSize: Int = (sampleRate * chunkDurationMs) / 1000 // 1600 shorts
@@ -41,11 +46,15 @@ class AudioCaptureManager(
     private var isRecording = false
     private var captureJob: Job? = null
 
-    private fun releaseRecorderOnce(target: AudioRecord?) {
-        if (target == null) return
+    private fun releaseRecorderOnce(target: AudioRecord?, releasedFlag: AtomicBoolean?) {
+        if (target == null || releasedFlag == null) return
         synchronized(releaseLock) {
-            if (recorder !== target) return
-            recorder = null
+            if (!releasedFlag.compareAndSet(false, true)) return
+            if (recorder === target) {
+                recorder = null
+                recorderReleased = null
+                isRecording = false
+            }
             try {
                 if (target.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                     target.stop()
@@ -67,108 +76,151 @@ class AudioCaptureManager(
         onError: (String) -> Unit = {},
         onAudioData: (ShortArray, Int) -> Unit
     ) {
-        if (isRecording) return
-
-        val audioFormat = AudioFormat.Builder()
-            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-            .setSampleRate(sampleRate)
-            .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
-            .build()
-
-        val createdRecorder = try {
-            AudioRecord.Builder()
-                .setAudioFormat(audioFormat)
-                .setBufferSizeInBytes(hardwareBufferSizeInBytes)
-                .setAudioPlaybackCaptureConfig(config)
-                .build()
-        } catch (e: SecurityException) {
-            Log.e("AudioCapture", "Missing RECORD_AUDIO permission", e)
-            onError("Thiếu quyền Ghi âm (RECORD_AUDIO). Hãy cấp quyền và thử lại.")
-            return
-        } catch (e: Exception) {
-            Log.e("AudioCapture", "Failed to build AudioRecord", e)
-            onError("Không khởi tạo được thu âm nội bộ: ${e.message}")
-            return
-        }
-
-        synchronized(releaseLock) {
-            recorder = createdRecorder
-        }
-
-        if (createdRecorder.state != AudioRecord.STATE_INITIALIZED) {
-            Log.e("AudioCapture", "Failed to initialize AudioRecord with 16kHz Mono 16-bit PCM")
-            releaseRecorderOnce(createdRecorder)
-            onError("AudioRecord chưa sẵn sàng (kiểm tra quyền RECORD_AUDIO hoặc thiết bị).")
-            return
-        }
-
-        isRecording = true
-        try {
-            createdRecorder.startRecording()
-        } catch (e: Exception) {
-            isRecording = false
-            releaseRecorderOnce(createdRecorder)
-            Log.e("AudioCapture", "startRecording failed", e)
-            onError("Không thể bắt đầu thu âm: ${e.message}")
-            return
-        }
-
-        Log.d("AITranslator", "AudioRecord started: $sampleRate Hz, Chunk: $chunkSize samples (${chunkDurationMs}ms)")
-
-        captureJob = scope.launch(Dispatchers.IO) {
-            val buffer = ShortArray(chunkSize)
-            try {
-                while (isActive && isRecording) {
-                    val readSize = createdRecorder.read(buffer, 0, buffer.size)
-                    if (readSize > 0) {
-                        if (isActive && isRecording) {
-                            onAudioData(buffer, readSize)
-                        }
-                    } else if (readSize < 0) {
-                        if (isRecording && isActive) {
-                            Log.e("AudioCapture", "AudioRecord.read error code=$readSize")
-                            isRecording = false
-                            onError("Thu âm nội bộ bị gián đoạn (mã lỗi $readSize).")
-                        }
-                        break
-                    }
-                }
-            } catch (e: CancellationException) {
-                Log.d("AITranslator", "Audio capture coroutine cancelled cleanly")
-                throw e
-            } catch (e: Exception) {
-                if (isRecording) {
-                    Log.e("AudioCapture", "Error in AudioCapture coroutine", e)
-                    isRecording = false
-                    onError("Lỗi luồng thu âm: ${e.message}")
-                }
-            } finally {
-                isRecording = false
-                releaseRecorderOnce(createdRecorder)
-                Log.d("AITranslator", "Audio capture coroutine finished")
+        val jobToStart: Job = synchronized(lifecycleLock) {
+            synchronized(releaseLock) {
+                if (isRecording || !scope.isActive) return
             }
+
+            val audioFormat = AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(sampleRate)
+                .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                .build()
+
+            val createdRecorder = try {
+                AudioRecord.Builder()
+                    .setAudioFormat(audioFormat)
+                    .setBufferSizeInBytes(hardwareBufferSizeInBytes)
+                    .setAudioPlaybackCaptureConfig(config)
+                    .build()
+            } catch (e: SecurityException) {
+                Log.e("AudioCapture", "Missing RECORD_AUDIO permission", e)
+                onError("Thiếu quyền Ghi âm (RECORD_AUDIO). Hãy cấp quyền và thử lại.")
+                return
+            } catch (e: Exception) {
+                Log.e("AudioCapture", "Failed to build AudioRecord", e)
+                onError("Không khởi tạo được thu âm nội bộ: ${e.message}")
+                return
+            }
+
+            val releasedFlag = AtomicBoolean(false)
+
+            if (createdRecorder.state != AudioRecord.STATE_INITIALIZED) {
+                Log.e("AudioCapture", "Failed to initialize AudioRecord with 16kHz Mono 16-bit PCM")
+                releaseRecorderOnce(createdRecorder, releasedFlag)
+                onError("AudioRecord chưa sẵn sàng (kiểm tra quyền RECORD_AUDIO hoặc thiết bị).")
+                return
+            }
+
+            val createdJob = synchronized(releaseLock) {
+                if (isRecording || !scope.isActive) {
+                    null
+                } else {
+                    recorder = createdRecorder
+                    recorderReleased = releasedFlag
+                    isRecording = true
+                    val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+                        val buffer = ShortArray(chunkSize)
+                        try {
+                            val started = synchronized(releaseLock) {
+                                if (recorder !== createdRecorder || !isRecording || !isActive || releasedFlag.get()) {
+                                    false
+                                } else {
+                                    createdRecorder.startRecording()
+                                    true
+                                }
+                            }
+                            if (!started) return@launch
+                            Log.d("AITranslator", "AudioRecord started: $sampleRate Hz, Chunk: $chunkSize samples (${chunkDurationMs}ms)")
+
+                            while (isActive && isRecording) {
+                                val readSize = createdRecorder.read(buffer, 0, buffer.size)
+                                if (readSize > 0) {
+                                    if (isActive && isRecording) {
+                                        onAudioData(buffer, readSize)
+                                    }
+                                } else if (readSize == 0) {
+                                    delay(10L)
+                                } else {
+                                    val shouldReport = synchronized(releaseLock) {
+                                        if (recorder === createdRecorder && isRecording && isActive) {
+                                            isRecording = false
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    }
+                                    if (shouldReport) {
+                                        Log.e("AudioCapture", "AudioRecord.read error code=$readSize")
+                                        onError("Thu âm nội bộ bị gián đoạn (mã lỗi $readSize).")
+                                    }
+                                    break
+                                }
+                            }
+                        } catch (e: CancellationException) {
+                            Log.d("AITranslator", "Audio capture coroutine cancelled cleanly")
+                            throw e
+                        } catch (e: Exception) {
+                            val shouldReport = synchronized(releaseLock) {
+                                if (recorder === createdRecorder && isRecording) {
+                                    isRecording = false
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            if (shouldReport) {
+                                Log.e("AudioCapture", "Error in AudioCapture coroutine", e)
+                                onError("Lỗi luồng thu âm: ${e.message}")
+                            }
+                        } finally {
+                            releaseRecorderOnce(createdRecorder, releasedFlag)
+                            Log.d("AITranslator", "Audio capture coroutine finished")
+                        }
+                    }
+                    captureJob = job
+                    job
+                }
+            }
+
+            if (createdJob == null) {
+                releaseRecorderOnce(createdRecorder, releasedFlag)
+                return
+            }
+
+            createdJob.invokeOnCompletion {
+                releaseRecorderOnce(createdRecorder, releasedFlag)
+            }
+            createdJob
         }
+
+        jobToStart.start()
     }
 
     fun stopCapturing() {
-        isRecording = false
-        val activeJob = captureJob
-        captureJob = null
-
-        val activeRecorder = synchronized(releaseLock) { recorder }
-        if (activeRecorder != null) {
-            try {
-                if (activeRecorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                    activeRecorder.stop()
+        val activeJob: Job?
+        val activeRecorder: AudioRecord?
+        val activeReleased: AtomicBoolean?
+        synchronized(releaseLock) {
+            isRecording = false
+            activeJob = captureJob
+            captureJob = null
+            activeRecorder = recorder
+            activeReleased = recorderReleased
+            if (activeRecorder != null && activeReleased?.get() == false) {
+                try {
+                    if (activeRecorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                        activeRecorder.stop()
+                    }
+                } catch (e: Exception) {
+                    Log.w("AudioCapture", "Error stopping AudioRecord: ${e.message}")
                 }
-            } catch (e: Exception) {
-                Log.w("AudioCapture", "Error stopping AudioRecord: ${e.message}")
             }
         }
 
         activeJob?.cancel()
         if (activeJob == null || activeJob.isCompleted) {
-            releaseRecorderOnce(activeRecorder)
+            releaseRecorderOnce(activeRecorder, activeReleased)
         }
     }
 }

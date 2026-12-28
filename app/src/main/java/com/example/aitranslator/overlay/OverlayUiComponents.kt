@@ -19,7 +19,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.wrapContentHeight
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.Text
@@ -189,16 +191,18 @@ internal fun SubtitleOverlayContent(
     } else {
         null
     }
+    val showLiveTranslateBadge = liveTranslateStatusBadge != null
     val showLiveCaptionResnap = !isTouchLocked && isLiveCaption && isLiveCaptionPinned && hasVisibleText
     val showOcrControls = !isTouchLocked && isOcr
-    val showLockChip = !isTouchLocked && hasVisibleText
+    val showLockChip = !isTouchLocked && (hasVisibleText || showOcrControls || showLiveTranslateBadge)
     val showHeaderRow = showDownloadingHint ||
         showLocalLoadingHint ||
         showLocalFallbackChip ||
-        liveTranslateStatusBadge != null ||
+        showLiveTranslateBadge ||
         showOcrControls ||
         showLiveCaptionResnap ||
         showLockChip
+    val useCompactHeaderOnly = !isLiveCaption && !hasVisibleText
 
     // Ẩn nền khi không có chữ (chỉ hiện nền mờ nhỏ nếu đang có badge trạng thái Live Translate)
     val bgColor = when {
@@ -227,9 +231,16 @@ internal fun SubtitleOverlayContent(
                         )
                 } else {
                     val widthFactor = if (isLandscape) 0.78f else 0.92f
-                    Modifier
-                        .width(screenWidth * widthFactor)
-                        .wrapContentHeight()
+                    if (hasVisibleText) {
+                        Modifier
+                            .width(screenWidth * widthFactor)
+                            .wrapContentHeight()
+                    } else {
+                        Modifier
+                            .wrapContentWidth()
+                            .widthIn(max = screenWidth * widthFactor)
+                            .wrapContentHeight()
+                    }
                 }
             )
             .background(
@@ -257,16 +268,15 @@ internal fun SubtitleOverlayContent(
         contentAlignment = Alignment.TopStart
     ) {
         Column(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = if (useCompactHeaderOnly) Modifier.wrapContentWidth() else Modifier.fillMaxWidth(),
             horizontalAlignment = Alignment.Start,
             verticalArrangement = Arrangement.Top
         ) {
             if (showHeaderRow) {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
+                    modifier = (if (useCompactHeaderOnly) Modifier.wrapContentWidth() else Modifier.fillMaxWidth())
                         .padding(bottom = if (hasVisibleText) 4.dp else 0.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = if (useCompactHeaderOnly) Arrangement.spacedBy(6.dp) else Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (liveTranslateStatusBadge != null) {
@@ -279,7 +289,7 @@ internal fun SubtitleOverlayContent(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier
                                 .weight(1f, fill = false)
-                                .padding(end = 6.dp)
+                                .padding(end = if (useCompactHeaderOnly) 0.dp else 6.dp)
                         )
                     } else if (modelStatus is ModelDownloadStatus.Downloading && showDownloadingHint) {
                         Text(
@@ -300,7 +310,7 @@ internal fun SubtitleOverlayContent(
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Medium
                         )
-                    } else {
+                    } else if (!useCompactHeaderOnly) {
                         Box(modifier = Modifier.size(1.dp))
                     }
 
@@ -581,8 +591,8 @@ internal fun OcrSelectorOverlayContent(
         Box(
             modifier = Modifier
                 .align(Alignment.BottomEnd)
-                .size(48.dp)
-                .padding(8.dp)
+                .size(40.dp)
+                .padding(6.dp)
                 .background(Color.Yellow, shape = RoundedCornerShape(4.dp))
         )
     }

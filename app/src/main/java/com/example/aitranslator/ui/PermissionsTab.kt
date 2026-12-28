@@ -115,7 +115,7 @@ internal fun PermissionsTab(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "Tự động bật/tắt Accessibility & Live Caption",
+                        text = "Tự động quản lý Accessibility và Live Caption",
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier
@@ -130,9 +130,9 @@ internal fun PermissionsTab(
                 }
                 Text(
                     text = if (permissionStatus.writeSecureSettingsGranted) {
-                        "Khi bấm Bật Live Caption, app tự bật Accessibility + Live Caption của máy; khi bấm Dừng, app tự thu hồi cả hai."
+                        "Khi dừng dịch, ứng dụng chỉ tắt những tính năng đã tự bật cho phiên dịch này."
                     } else {
-                        "Cấp quyền WRITE_SECURE_SETTINGS 1 lần qua ADB trên máy tính (không cần root, bền qua khởi động lại) để app tự bật/tắt cả Accessibility và Live Caption hệ thống:"
+                        "Cấp quyền WRITE_SECURE_SETTINGS một lần qua ADB để ứng dụng tự bật các tính năng còn thiếu và khôi phục cài đặt khi dừng dịch."
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = Color(0xFF616161)

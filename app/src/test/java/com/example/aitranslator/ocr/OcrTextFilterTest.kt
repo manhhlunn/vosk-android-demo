@@ -9,6 +9,19 @@ import java.nio.ByteBuffer
 class OcrTextFilterTest {
 
     @Test
+    fun `reset accepts identical text again and clears a previous line on a blank region`() {
+        val filter = OcrTextFilter()
+        val line = "What happened?"
+        assertEquals(OcrFilterAction.Emit(line), filter.onRecognized(line, true))
+        filter.reset()
+        assertEquals(OcrFilterAction.Emit(line), filter.onRecognized(line, true))
+        filter.reset()
+        assertEquals(OcrFilterAction.Ignore, filter.onRecognized("", true))
+        assertEquals(OcrFilterAction.ClearOverlay, filter.onRecognized("", true))
+        assertEquals(OcrFilterAction.Ignore, filter.onRecognized("", true))
+    }
+
+    @Test
     fun `clears overlay after consecutive blank frames and accepts repeated subtitle`() {
         val filter = OcrTextFilter(blankFramesToClear = 2)
 
@@ -43,6 +56,37 @@ class OcrTextFilterTest {
         assertEquals(
             OcrFilterAction.Emit("Run now!"),
             filter.onRecognized("Run now!", usesSpaceSeparatedWords = true)
+        )
+    }
+
+    @Test
+    fun `OcrTextFilter ignores trailing 1-char punctuation flicker while emitting meaningful progressive growth`() {
+        val filter = OcrTextFilter(blankFramesToClear = 2)
+
+        assertEquals(
+            OcrFilterAction.Emit("We need to get out of here!"),
+            filter.onRecognized("We need to get out of here!", usesSpaceSeparatedWords = true)
+        )
+        // Mất 1 ký tự dấu câu ở cuối (prev.startsWith(text)) -> phải đi qua Levenshtein (>= 0.85) và bị bỏ qua
+        assertEquals(
+            OcrFilterAction.Ignore,
+            filter.onRecognized("We need to get out of here", usesSpaceSeparatedWords = true)
+        )
+
+        filter.reset()
+        assertEquals(
+            OcrFilterAction.Emit("We need to get out of here"),
+            filter.onRecognized("We need to get out of here", usesSpaceSeparatedWords = true)
+        )
+        // Thêm 1 ký tự dấu câu ở cuối (1-char jitter) -> bỏ qua
+        assertEquals(
+            OcrFilterAction.Ignore,
+            filter.onRecognized("We need to get out of here!", usesSpaceSeparatedWords = true)
+        )
+        // Tăng trưởng có ý nghĩa (thêm từ mới >= 3 ký tự) -> emit ngay
+        assertEquals(
+            OcrFilterAction.Emit("We need to get out of here now"),
+            filter.onRecognized("We need to get out of here now", usesSpaceSeparatedWords = true)
         )
     }
 

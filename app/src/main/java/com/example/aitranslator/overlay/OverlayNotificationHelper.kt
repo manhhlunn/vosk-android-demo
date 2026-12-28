@@ -9,6 +9,7 @@ import android.content.Intent
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import com.example.aitranslator.settings.SettingsRepository
+import com.example.aitranslator.settings.SourceLanguage
 import com.example.aitranslator.settings.TranslationMode
 
 internal class OverlayNotificationHelper(private val context: Context) {
@@ -32,7 +33,8 @@ internal class OverlayNotificationHelper(private val context: Context) {
     fun build(
         mode: TranslationMode,
         isLiveCaptionPinned: Boolean = false,
-        isTouchLocked: Boolean = false
+        isTouchLocked: Boolean = false,
+        sourceLanguage: SourceLanguage = SettingsRepository.settings.value.sourceLanguage
     ): Notification {
         val stopIntent = Intent(context, SubtitleOverlayService::class.java).apply {
             action = SubtitleOverlayService.ACTION_STOP
@@ -58,7 +60,7 @@ internal class OverlayNotificationHelper(private val context: Context) {
         val contentText = if (mode == TranslationMode.LIVE_TRANSLATE) {
             "Đang dịch Live (Tự nhận diện → Việt)$lockStatusText"
         } else {
-            "Đang dịch (${SettingsRepository.settings.value.sourceLanguage.displayName} → Việt)$lockStatusText"
+            "Đang dịch (${sourceLanguage.displayName} → Việt)$lockStatusText"
         }
         val builder = NotificationCompat.Builder(context, CHANNEL_ID)
             .setContentTitle("AI Translator (${mode.displayName})")
@@ -90,9 +92,10 @@ internal class OverlayNotificationHelper(private val context: Context) {
     fun notify(
         mode: TranslationMode,
         isLiveCaptionPinned: Boolean,
-        isTouchLocked: Boolean
+        isTouchLocked: Boolean,
+        sourceLanguage: SourceLanguage = SettingsRepository.settings.value.sourceLanguage
     ) {
         val manager = context.getSystemService(NotificationManager::class.java)
-        manager.notify(NOTIFICATION_ID, build(mode, isLiveCaptionPinned, isTouchLocked))
+        manager.notify(NOTIFICATION_ID, build(mode, isLiveCaptionPinned, isTouchLocked, sourceLanguage))
     }
 }

@@ -267,6 +267,10 @@ object TechGlossary {
         )
     )
 
+    private val ramTechContextSourceRegex = Regex(
+        "(?:\\bRAM\\b|(?i)(?:\\b\\d+\\s*(?:gb|mb|tb)\\s+ram\\b|\\bram\\s*(?:\\d+\\s*(?:gb|mb|tb)|usage|memory|ddr\\d?|slot|stick|speed|capacity)\\b|\\b(?:memory|ddr\\d?|vram|cpu|gpu)\\b.{0,24}\\bram\\b))"
+    )
+
     private val canonicalTermRules: List<CanonicalTermRule> = listOf(
         "LLM", "LLMs", "API", "APIs", "SQL", "DB", "UI", "UX",
         "SDK", "JSON", "HTTP", "HTTPS", "CPU", "GPU", "RAM", "Opus", "Claude"
@@ -274,7 +278,7 @@ object TechGlossary {
         val escaped = Regex.escape(term)
         CanonicalTermRule(
             term = term,
-            sourcePattern = Regex("(?i)\\b$escaped\\b"),
+            sourcePattern = if (term == "RAM") ramTechContextSourceRegex else Regex("(?i)\\b$escaped\\b"),
             targetPattern = Regex("(?i)(?<!\\p{L})$escaped(?!\\p{L})")
         )
     }

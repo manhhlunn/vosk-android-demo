@@ -78,7 +78,8 @@ internal fun interface LiveTranslateSocketFactory {
  */
 internal class LiveTranslateTranscriptAssembler(
     private val maxHistoryTurns: Int = TranslationPipeline.ROLLING_HISTORY_MAX_SENTENCES,
-    private val autoSplitCharThreshold: Int = 140
+    private val autoSplitCharThreshold: Int = 140,
+    private val hardSplitCharThreshold: Int = 280
 ) {
     private val completedTurns = ArrayDeque<String>()
     private val currentTurn = StringBuilder()
@@ -125,17 +126,33 @@ internal class LiveTranslateTranscriptAssembler(
     fun currentState(): SubtitleState = buildStateLocked()
 
     private fun splitLongTurnIfNeeded() {
-        if (currentTurn.length < autoSplitCharThreshold) return
-        val text = currentTurn.toString()
-        val splitIdx = findLastSentenceBoundary(text)
-        if (splitIdx <= 0 || splitIdx >= text.length) return
-        val finishedPart = text.substring(0, splitIdx).trim()
-        val tailPart = text.substring(splitIdx).trimStart()
-        if (finishedPart.isNotEmpty()) {
+        val effectiveHardCap = maxOf(autoSplitCharThreshold, hardSplitCharThreshold)
+        while (currentTurn.length >= autoSplitCharThreshold) {
+            val text = currentTurn.toString()
+            var splitIdx = findLastSentenceBoundary(text)
+            if (splitIdx <= 0 || splitIdx >= text.length) {
+                if (text.length < effectiveHardCap) return
+                splitIdx = findLastWhitespaceBoundary(text, effectiveHardCap)
+                if (splitIdx <= 0 || splitIdx >= text.length) {
+                    splitIdx = effectiveHardCap
+                }
+            }
+            val finishedPart = text.substring(0, splitIdx).trim()
+            val tailPart = text.substring(splitIdx).trimStart()
+            if (finishedPart.isEmpty()) return
             pushCompletedLocked(finishedPart)
             currentTurn.clear()
             currentTurn.append(tailPart)
         }
+    }
+
+    private fun findLastWhitespaceBoundary(text: String, limit: Int): Int {
+        val searchFrom = minOf(text.length - 1, limit)
+        for (i in searchFrom downTo 1) {
+            val c = text[i]
+            if (c == ' ' || c == '\n') return i
+        }
+        return -1
     }
 
     private fun findLastSentenceBoundary(text: String): Int {
@@ -277,7 +294,7 @@ class GeminiLiveTranslateClient internal constructor(
                         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                             val code = response?.code
                             val bodyMsg = try {
-                                response?.body?.string()?.take(200)
+                                response?.body?.string()?.take(4096)
                             } catch (_: Exception) {
                                 null
                             }
@@ -473,6 +490,7 @@ class GeminiLiveTranslateClient internal constructor(
     private var isStarted: Boolean = false
     private var isClosed: Boolean = false
     private var isSleeping: Boolean = false
+    private var waitingForAvailableKey: Boolean = false
     private var lastVoiceAtMs: Long = 0L
     private var consecutiveSoftSpeechChunks: Int = 0
     private var consecutiveFailures: Int = 0
@@ -489,10 +507,12 @@ class GeminiLiveTranslateClient internal constructor(
             if (isClosed || isStarted) return
             isStarted = true
             isSleeping = false
+            waitingForAvailableKey = false
             lastVoiceAtMs = clockMs()
             consecutiveSoftSpeechChunks = 0
             consecutiveFailures = 0
             preRollBuffer.clear()
+            transcriptAssembler.clear()
             shouldConnect = true
         }
         if (shouldConnect) {
@@ -508,6 +528,7 @@ class GeminiLiveTranslateClient internal constructor(
             isStarted = false
             isSleeping = false
             isConnecting = false
+            waitingForAvailableKey = false
             sessionGen.incrementAndGet()
             cancelReconnectLocked()
             cancelSetupTimeoutLocked()
@@ -519,9 +540,9 @@ class GeminiLiveTranslateClient internal constructor(
             activeSocket = null
             setupCompleted = false
             preRollBuffer.clear()
+            transcriptAssembler.clear()
             _connectionState.value = LiveTranslateConnectionState.Idle
         }
-        transcriptAssembler.commitTurn()
         closeSocketGracefully(socketToClose, sendStreamEnd = wasSetupDone, reason = "client_stop")
     }
 
@@ -530,59 +551,6 @@ class GeminiLiveTranslateClient internal constructor(
             isClosed = true
         }
         stop()
-    }
-
-    /**
-     * Mở lại phiên khi người dùng đổi Thể loại phim lúc đang chạy,
-     * vì `gemini-4-live-translate` chỉ nhận `systemInstruction` tại khung `setup`.
-     */
-    fun restartSessionForConfigChange() {
-        val socketToClose: LiveTranslateSocket?
-        val wasSetupDone: Boolean
-        val shouldReconnectNow: Boolean
-        synchronized(stateLock) {
-            if (!isStarted || isClosed) return
-            if (isSleeping && activeSocket == null && !isConnecting) {
-                return
-            }
-            sessionGen.incrementAndGet()
-            cancelReconnectLocked()
-            cancelSetupTimeoutLocked()
-            socketToClose = activeSocket
-            wasSetupDone = setupCompleted
-            activeSocket = null
-            isConnecting = false
-            setupCompleted = false
-            consecutiveFailures = 0
-            shouldReconnectNow = true
-            _connectionState.value = LiveTranslateConnectionState.Reconnecting("Áp dụng thể loại phim mới...")
-        }
-        transcriptAssembler.commitTurn()
-        closeSocketGracefully(socketToClose, sendStreamEnd = wasSetupDone, reason = "config_updated")
-        if (shouldReconnectNow) {
-            connectLockedOrSchedule()
-        }
-    }
-
-    /**
-     * Gọi lại khi người dùng vừa thêm API Key mới lúc client đang báo lỗi thiếu/hết key.
-     */
-    fun retryIfInError() {
-        val shouldRetry: Boolean
-        synchronized(stateLock) {
-            if (!isStarted || isClosed) return
-            val cur = _connectionState.value
-            shouldRetry = cur is LiveTranslateConnectionState.Error && activeSocket == null && !isConnecting
-            if (shouldRetry) {
-                cancelReconnectLocked()
-                consecutiveFailures = 0
-                isSleeping = false
-                lastVoiceAtMs = clockMs()
-            }
-        }
-        if (shouldRetry) {
-            connectLockedOrSchedule()
-        }
     }
 
     /**
@@ -633,6 +601,17 @@ class GeminiLiveTranslateClient internal constructor(
                 pushPreRollLocked(pcmShortsToLittleEndianBytes(samples, safeCount))
                 if (isSleeping && speechDetected && activeSocket == null && !isConnecting && reconnectJob == null) {
                     isSleeping = false
+                    consecutiveFailures = 0
+                    wakeUpAndConnect = true
+                } else if (
+                    waitingForAvailableKey &&
+                    !isSleeping &&
+                    activeSocket == null &&
+                    !isConnecting &&
+                    inspectEligibleKeysLocked(now).hasReadyKey
+                ) {
+                    waitingForAvailableKey = false
+                    cancelReconnectLocked()
                     consecutiveFailures = 0
                     wakeUpAndConnect = true
                 }
@@ -759,6 +738,7 @@ class GeminiLiveTranslateClient internal constructor(
             val now = clockMs()
             val pick = pickEligibleApiKeyLocked(now)
             if (pick.apiKey == null) {
+                waitingForAvailableKey = true
                 if (pick.minWaitMs < 0L) {
                     _connectionState.value = LiveTranslateConnectionState.Error("Chưa cấu hình Gemini API Key")
                     return
@@ -772,6 +752,7 @@ class GeminiLiveTranslateClient internal constructor(
                 return
             }
 
+            waitingForAvailableKey = false
             apiKey = pick.apiKey
             masked = SettingsRepository.maskApiKey(apiKey)
             activeApiKey = apiKey
@@ -1042,9 +1023,11 @@ class GeminiLiveTranslateClient internal constructor(
             if (rotateImmediately) {
                 val inspection = inspectEligibleKeysLocked(now)
                 if (inspection.hasReadyKey) {
+                    waitingForAvailableKey = false
                     _connectionState.value = LiveTranslateConnectionState.Reconnecting("Đổi sang API Key dự phòng...")
                 } else if (inspection.minWaitMs > 0L) {
                     rotateImmediately = false
+                    waitingForAvailableKey = true
                     val waitSec = ((inspection.minWaitMs + 999L) / 1_000L).coerceAtLeast(1L)
                     _connectionState.value = LiveTranslateConnectionState.Error(
                         buildAllKeysCooldownMessage(waitSec, inspection.allAuthErrors)
@@ -1052,6 +1035,7 @@ class GeminiLiveTranslateClient internal constructor(
                     scheduleReconnectLocked(inspection.minWaitMs.coerceAtLeast(1_000L))
                 } else {
                     rotateImmediately = false
+                    waitingForAvailableKey = true
                     _connectionState.value = LiveTranslateConnectionState.Error("Chưa cấu hình Gemini API Key")
                 }
             }

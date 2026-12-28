@@ -1,6 +1,7 @@
 package com.example.aitranslator.ui
 
 import android.content.Intent
+import android.os.Process
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -8,7 +9,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -54,8 +57,10 @@ import com.example.aitranslator.translation.LiteRtLmEngineAdapter
 import com.example.aitranslator.translation.LocalLlmModelCatalog
 import com.example.aitranslator.translation.LocalLlmRefiner
 import com.example.aitranslator.translation.LocalModelManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -68,6 +73,7 @@ internal fun MainScreen(
     onDismissPermissionNotice: () -> Unit,
     onStartTranslation: (TranslationMode) -> Unit,
     onStopTranslation: () -> Unit,
+    onUnlockTouch: () -> Unit,
     onOpenOverlayPermission: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
     onRequestAudioPermission: () -> Unit,
@@ -78,6 +84,8 @@ internal fun MainScreen(
     val settings by SettingsRepository.settings.collectAsState()
     val isServiceRunning by SubtitleOverlayService.isRunning.collectAsState()
     val activeServiceMode by SubtitleOverlayService.activeMode.collectAsState()
+    val isTouchLocked by SubtitleOverlayService.isTouchLocked.collectAsState()
+    val is64Bit = remember { Process.is64Bit() }
 
     val availableVoskModels = remember {
         try {
@@ -98,21 +106,26 @@ internal fun MainScreen(
     val localDownloadState by localModelManager.downloadState.collectAsState()
     val localModelInventoryVersion by localModelManager.inventoryVersion.collectAsState()
     val localManagerNotice by localModelManager.lastNotice.collectAsState()
+    var isStartingTranslation by remember { mutableStateOf(false) }
     var isTestingLocalModel by remember { mutableStateOf(false) }
     var localTestStatus by remember { mutableStateOf<String?>(null) }
     var sampleTestJob by remember { mutableStateOf<Job?>(null) }
+    var fetchModelsJob by remember { mutableStateOf<Job?>(null) }
+    var quotaCheckJob by remember { mutableStateOf<Job?>(null) }
 
     val importLocalModelLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
-        if (uri != null) {
+        if (uri != null && !SubtitleOverlayService.isRunning.value) {
             localTestStatus = null
             localModelManager.startImportCustomModel(uri) { imported ->
-                SettingsRepository.update {
-                    it.copy(
-                        localLlmModelId = LocalLlmModelCatalog.CUSTOM_MODEL_ID,
-                        localLlmCustomModelPath = imported.absolutePath
-                    )
+                if (!SubtitleOverlayService.isRunning.value) {
+                    SettingsRepository.update {
+                        it.copy(
+                            localLlmModelId = LocalLlmModelCatalog.CUSTOM_MODEL_ID,
+                            localLlmCustomModelPath = imported.absolutePath
+                        )
+                    }
                 }
             }
         }
@@ -120,8 +133,17 @@ internal fun MainScreen(
 
     LaunchedEffect(isServiceRunning) {
         if (isServiceRunning) {
+            isStartingTranslation = false
             sampleTestJob?.cancel()
             sampleTestJob = null
+            if (localTestStatus?.startsWith("⏳") == true) localTestStatus = null
+            fetchModelsJob?.cancel()
+            fetchModelsJob = null
+            if (geminiModelStatus?.startsWith("Đang") == true) geminiModelStatus = null
+            quotaCheckJob?.cancel()
+            quotaCheckJob = null
+            if (quotaCheckSummary?.startsWith("Đang") == true) quotaCheckSummary = null
+            localModelManager.cancelActiveDownload()
         }
     }
 
@@ -203,6 +225,15 @@ internal fun MainScreen(
                                         maxLines = 1
                                     )
                                 }
+                                if (isTouchLocked) {
+                                    TextButton(onClick = onUnlockTouch) {
+                                        Text(
+                                            text = "Mở khóa",
+                                            color = Color(0xFFE65100),
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
                                 TextButton(onClick = onStopTranslation) {
                                     Text(
                                         text = "Dừng",
@@ -262,35 +293,60 @@ internal fun MainScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
+                .consumeWindowInsets(innerPadding)
+                .imePadding()
         ) {
             when (selectedTab) {
                 AppTab.TRANSLATE -> TranslateTab(
                     settings = settings,
                     availableVoskModels = availableVoskModels,
                     isServiceRunning = isServiceRunning,
+                    isTouchLocked = isTouchLocked,
+                    isStartingTranslation = isStartingTranslation,
+                    activeServiceMode = activeServiceMode,
                     isLocalModelReady = activeLocalModelFile != null,
                     localModelLabel = activeLocalModelLabel,
                     missingPermissions = missingRequiredPermissions,
-                    onStartTranslation = { mode ->
+                    onStartTranslation = { _ ->
+                        if (isServiceRunning || isStartingTranslation) return@TranslateTab
+                        fetchModelsJob?.cancel()
+                        fetchModelsJob = null
+                        if (geminiModelStatus?.startsWith("Đang") == true) geminiModelStatus = null
+                        quotaCheckJob?.cancel()
+                        quotaCheckJob = null
+                        if (quotaCheckSummary?.startsWith("Đang") == true) quotaCheckSummary = null
+                        localModelManager.cancelActiveDownload()
                         val runningTest = sampleTestJob
                         if (runningTest != null && runningTest.isActive) {
+                            isStartingTranslation = true
                             coroutineScope.launch {
-                                runningTest.cancelAndJoin()
-                                sampleTestJob = null
-                                onStartTranslation(mode)
+                                try {
+                                    runningTest.cancelAndJoin()
+                                    sampleTestJob = null
+                                    if (localTestStatus?.startsWith("⏳") == true) {
+                                        localTestStatus = null
+                                    }
+                                    if (!SubtitleOverlayService.isRunning.value) {
+                                        onStartTranslation(SettingsRepository.settings.value.translationMode)
+                                    }
+                                } finally {
+                                    isStartingTranslation = false
+                                }
                             }
                         } else {
                             sampleTestJob = null
-                            onStartTranslation(mode)
+                            onStartTranslation(SettingsRepository.settings.value.translationMode)
                         }
                     },
                     onStopTranslation = onStopTranslation,
+                    onUnlockTouch = onUnlockTouch,
                     onNavigateToTab = { target -> selectedTab = target }
                 )
 
                 AppTab.AI_MOVIE -> AiMovieTab(
                     settings = settings,
                     isServiceRunning = isServiceRunning,
+                    onStopTranslation = onStopTranslation,
                     isFetchingGeminiModels = isFetchingGeminiModels,
                     geminiModelStatus = geminiModelStatus,
                     isCheckingQuota = isCheckingQuota,
@@ -303,52 +359,80 @@ internal fun MainScreen(
                     localTestStatus = localTestStatus ?: localManagerNotice,
                     onFetchGeminiModels = {
                         val apiKeys = settings.effectiveGeminiApiKeys
-                        if (isFetchingGeminiModels || apiKeys.isEmpty()) return@AiMovieTab
+                        if (isServiceRunning || isFetchingGeminiModels || apiKeys.isEmpty()) return@AiMovieTab
                         isFetchingGeminiModels = true
                         geminiModelStatus = "Đang tải danh sách model từ Gemini API..."
-                        coroutineScope.launch {
-                            val result = GeminiModelFetcher.fetchAvailableModels(apiKeys)
-                            isFetchingGeminiModels = false
-                            result.onSuccess { models ->
-                                val ids = models.map { it.id }
-                                val updated = SettingsRepository.update { current ->
-                                    val nextSelected = if (current.geminiModel in ids) {
-                                        current.geminiModel
-                                    } else {
-                                        GeminiModelFetcher.pickBestSubtitleModel(ids) ?: ids.first()
-                                    }
-                                    current.copy(
-                                        geminiModel = nextSelected,
-                                        cachedGeminiModels = ids
-                                    )
+                        fetchModelsJob = coroutineScope.launch {
+                            try {
+                                val result = GeminiModelFetcher.fetchAvailableModels(apiKeys)
+                                if (SubtitleOverlayService.isRunning.value) {
+                                    geminiModelStatus = "Đã bỏ qua cập nhật danh sách model vì đang dịch."
+                                    return@launch
                                 }
-                                val newCount = ids.count { GeminiModelFetcher.isNewModel(it) }
-                                val newSuffix = if (newCount > 0) " · $newCount model NEW" else ""
-                                geminiModelStatus = "Đã tải ${ids.size} model$newSuffix (đang chọn: ${updated.geminiModel})"
-                            }.onFailure { err ->
-                                geminiModelStatus = "Lỗi tải model: ${err.message}"
+                                result.onSuccess { models ->
+                                    val ids = models.map { it.id }
+                                    val updated = SettingsRepository.update { current ->
+                                        val nextSelected = if (current.geminiModel in ids) {
+                                            current.geminiModel
+                                        } else {
+                                            GeminiModelFetcher.pickBestSubtitleModel(ids) ?: ids.first()
+                                        }
+                                        current.copy(
+                                            geminiModel = nextSelected,
+                                            cachedGeminiModels = ids
+                                        )
+                                    }
+                                    val newCount = ids.count { GeminiModelFetcher.isNewModel(it) }
+                                    val newSuffix = if (newCount > 0) " · $newCount model NEW" else ""
+                                    geminiModelStatus = "Đã tải ${ids.size} model$newSuffix (đang chọn: ${updated.geminiModel})"
+                                }.onFailure { err ->
+                                    geminiModelStatus = "Lỗi tải model: ${err.message}"
+                                }
+                            } catch (e: CancellationException) {
+                                if (geminiModelStatus?.startsWith("Đang") == true) {
+                                    geminiModelStatus = null
+                                }
+                                throw e
+                            } finally {
+                                isFetchingGeminiModels = false
+                                fetchModelsJob = null
                             }
                         }
                     },
                     onCheckQuota = {
                         val apiKeys = settings.effectiveGeminiApiKeys
-                        if (isCheckingQuota || apiKeys.isEmpty()) return@AiMovieTab
+                        if (isServiceRunning || isCheckingQuota || apiKeys.isEmpty()) return@AiMovieTab
                         val modelId = settings.geminiModel
                         isCheckingQuota = true
                         quotaCheckSummary = "Đang kiểm tra ${apiKeys.size} API Key với $modelId..."
-                        coroutineScope.launch {
-                            val reports = GeminiQuotaChecker.checkAllKeys(apiKeys, modelId)
-                            isCheckingQuota = false
-                            quotaReportsByFingerprint = reports.associateBy { it.keyFingerprint }
-                            val okCount = reports.count { it.status == GeminiKeyProbeStatus.AVAILABLE }
-                            val latest = SettingsRepository.settings.value
-                            val usageText = if (latest.aiDailyLimit > 0) {
-                                "Tổng hạn mức app còn ${latest.totalAiRemainingToday}/${latest.totalAiDailyCapacity} lượt."
-                            } else {
-                                "Đã dùng hôm nay: ${latest.aiCallsToday} lượt (tự đổi key khi 429)."
+                        quotaCheckJob = coroutineScope.launch {
+                            try {
+                                val reports = GeminiQuotaChecker.checkAllKeys(apiKeys, modelId)
+                                if (SubtitleOverlayService.isRunning.value) {
+                                    if (quotaCheckSummary?.startsWith("Đang") == true) {
+                                        quotaCheckSummary = null
+                                    }
+                                    return@launch
+                                }
+                                quotaReportsByFingerprint = reports.associateBy { it.keyFingerprint }
+                                val okCount = reports.count { it.status == GeminiKeyProbeStatus.AVAILABLE }
+                                val latest = SettingsRepository.settings.value
+                                val usageText = if (latest.aiDailyLimit > 0) {
+                                    "Tổng hạn mức app còn ${latest.totalAiRemainingToday}/${latest.totalAiDailyCapacity} lượt."
+                                } else {
+                                    "Đã dùng hôm nay: ${latest.aiCallsToday} lượt (tự đổi key khi 429)."
+                                }
+                                quotaCheckSummary =
+                                    "Đã kiểm tra ${reports.size} key ($modelId): $okCount/${reports.size} sẵn sàng · $usageText"
+                            } catch (e: CancellationException) {
+                                if (quotaCheckSummary?.startsWith("Đang") == true) {
+                                    quotaCheckSummary = null
+                                }
+                                throw e
+                            } finally {
+                                isCheckingQuota = false
+                                quotaCheckJob = null
                             }
-                            quotaCheckSummary =
-                                "Đã kiểm tra ${reports.size} key ($modelId): $okCount/${reports.size} sẵn sàng · $usageText"
                         }
                     },
                     onOpenAiStudioRateLimits = {
@@ -363,6 +447,7 @@ internal fun MainScreen(
                         }
                     },
                     onDownloadLocalPreset = { preset ->
+                        if (isServiceRunning || isTestingLocalModel) return@AiMovieTab
                         localTestStatus = null
                         localModelManager.startDownloadPreset(preset)
                     },
@@ -370,27 +455,36 @@ internal fun MainScreen(
                         localModelManager.cancelActiveDownload()
                     },
                     onImportLocalModel = {
+                        if (isServiceRunning || isTestingLocalModel) return@AiMovieTab
                         localTestStatus = null
                         importLocalModelLauncher.launch(arrayOf("*/*"))
                     },
                     onDeleteActiveLocalModel = {
+                        if (isServiceRunning || isTestingLocalModel) return@AiMovieTab
                         localTestStatus = null
                         localModelManager.clearNotice()
-                        if (settings.localLlmModelId == LocalLlmModelCatalog.CUSTOM_MODEL_ID) {
-                            localModelManager.deleteCustomModel(settings.localLlmCustomModelPath)
-                            SettingsRepository.update {
-                                it.copy(
-                                    localLlmModelId = LocalLlmModelCatalog.DEFAULT_MODEL_ID,
-                                    localLlmCustomModelPath = ""
-                                )
+                        val deleted = if (settings.localLlmModelId == LocalLlmModelCatalog.CUSTOM_MODEL_ID) {
+                            localModelManager.deleteCustomModel(settings.localLlmCustomModelPath).also { ok ->
+                                if (ok) {
+                                    SettingsRepository.update {
+                                        it.copy(
+                                            localLlmModelId = LocalLlmModelCatalog.DEFAULT_MODEL_ID,
+                                            localLlmCustomModelPath = ""
+                                        )
+                                    }
+                                }
                             }
                         } else {
                             LocalLlmModelCatalog.findById(settings.localLlmModelId)?.let { preset ->
                                 localModelManager.deletePreset(preset)
-                            }
+                            } ?: false
                         }
                         localModelManager.clearError()
-                        localTestStatus = "Đã xóa file model local."
+                        localTestStatus = if (deleted) {
+                            "Đã xóa file model local."
+                        } else {
+                            "⚠️ Không thể xóa file model local (có thể đang được sử dụng)."
+                        }
                     },
                     onTestLocalModel = {
                         if (isTestingLocalModel || isServiceRunning) return@AiMovieTab
@@ -428,7 +522,13 @@ internal fun MainScreen(
                                             sourceLanguage = settings.sourceLanguage
                                         )
                                     } finally {
-                                        refiner.close()
+                                        try {
+                                            withContext(NonCancellable) {
+                                                refiner.unload()
+                                            }
+                                        } finally {
+                                            refiner.close()
+                                        }
                                     }
                                 }
                                 result.onSuccess { r ->
@@ -437,6 +537,11 @@ internal fun MainScreen(
                                 }.onFailure { err ->
                                     localTestStatus = "Lỗi thử AI Local: ${err.message ?: "Không xác định"}"
                                 }
+                            } catch (e: CancellationException) {
+                                if (localTestStatus?.startsWith("⏳") == true) {
+                                    localTestStatus = null
+                                }
+                                throw e
                             } finally {
                                 isTestingLocalModel = false
                                 sampleTestJob = null
@@ -447,7 +552,9 @@ internal fun MainScreen(
 
                 AppTab.SUBTITLE -> SubtitleStyleTab(
                     settings = settings,
-                    hasReadyLocalModel = localModelManager.resolveActiveModelFile(settings) != null
+                    isServiceRunning = isServiceRunning,
+                    hasReadyLocalModel = activeLocalModelFile != null,
+                    is64Bit = is64Bit
                 )
 
                 AppTab.PERMISSIONS -> PermissionsTab(

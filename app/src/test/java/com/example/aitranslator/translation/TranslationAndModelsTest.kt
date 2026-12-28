@@ -3,8 +3,10 @@ package com.example.aitranslator.translation
 import com.example.aitranslator.settings.MovieGenre
 import com.example.aitranslator.settings.SourceLanguage
 import com.example.aitranslator.settings.TranslationMode
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -302,5 +304,60 @@ class TranslationAndModelsTest {
         )
         assertEquals("Ta đã vượt qua biên giới rồi.", parsed[0])
         assertEquals("- Khoan đã nào!", parsed[1])
+    }
+
+    @Test
+    fun `isValidVietnamese allows universal loanwords while rejecting untranslated English and CJK-to-English`() {
+        // Từ mượn / thán từ quốc tế trùng nguyên bản vẫn hợp lệ
+        assertTrue(TranslationPipeline.isValidVietnamese("OK!", "OK!"))
+        assertTrue(TranslationPipeline.isValidVietnamese("Taxi", "taxi"))
+        assertTrue(TranslationPipeline.isValidVietnamese("WiFi", "wifi"))
+        assertTrue(TranslationPipeline.isValidVietnamese("Hello.", "Hello"))
+
+        // Không chấp nhận 2 từ tiếng Anh chưa dịch hay CJK dịch nhầm sang tiếng Anh
+        assertFalse(TranslationPipeline.isValidVietnamese("I'm sorry", "My apologies"))
+        assertFalse(TranslationPipeline.isValidVietnamese("Don't stop", "Don't go"))
+        assertFalse(TranslationPipeline.isValidVietnamese("こんにちは", "The weather is nice"))
+        assertFalse(TranslationPipeline.isValidVietnamese("你好世界", "Hello world today"))
+        assertFalse(TranslationPipeline.isValidVietnamese("おはよう", "Good morning friend"))
+
+        // Tiếng Việt không dấu vẫn hợp lệ (kể cả từ "the" đi cùng từ gợi ý tiếng Việt)
+        assertTrue(TranslationPipeline.isValidVietnamese("Why?", "Sao the?"))
+        assertTrue(TranslationPipeline.isValidVietnamese("待って", "Cho em xem"))
+    }
+
+    @Test
+    fun `GoogleHttpTranslator translateBatch sanitizes embedded newlines for 1-to-1 line alignment`() = runTest {
+        var sentPayload = ""
+        val translator = GoogleHttpTranslator(
+            executeHttpOverride = { payload, _ ->
+                sentPayload = payload
+                "Dòng một đã ghép gọn\nDòng hai bình thường"
+            }
+        )
+
+        val result = translator.translateBatch(
+            lines = listOf("First line\nwrapped onto second", "Second normal line"),
+            sourceLanguage = SourceLanguage.ENGLISH,
+            includeTechRules = false
+        )
+
+        assertEquals("First line wrapped onto second\nSecond normal line", sentPayload)
+        assertEquals(2, result.size)
+        assertEquals("Dòng một đã ghép gọn", result[0])
+        assertEquals("Dòng hai bình thường", result[1])
+    }
+
+    @Test
+    fun `LocalModelManager Content-Range helpers parse 416 total size and validate 206 resume offset`() {
+        assertEquals(1_234_567_890L, LocalModelManager.parseContentRangeTotalBytes("bytes */1234567890"))
+        assertEquals(1_234_567_890L, LocalModelManager.parseContentRangeTotalBytes("bytes 100-999/1234567890"))
+        assertNull(LocalModelManager.parseContentRangeTotalBytes("bytes */*"))
+        assertNull(LocalModelManager.parseContentRangeTotalBytes(null))
+
+        assertTrue(LocalModelManager.isValidResumeContentRange("bytes 500-999/1000", 500L))
+        assertFalse(LocalModelManager.isValidResumeContentRange("bytes 0-999/1000", 500L))
+        assertFalse(LocalModelManager.isValidResumeContentRange("bytes 5000-5999/6000", 500L))
+        assertFalse(LocalModelManager.isValidResumeContentRange(null, 500L))
     }
 }

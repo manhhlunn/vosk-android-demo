@@ -522,4 +522,68 @@ class GeminiMultiKeyAndQuotaTest {
         assertTrue(second is AiRefineResult.Success)
         assertEquals(listOf("gemini-3.5-flash-lite"), triedModels)
     }
+
+    @Test
+    fun `GeminiRefiner auth cooldown does not report 5-minute rate-limit cooldown and returns Skipped on next batch`() = runTest {
+        val badKey = "AIzaAuthFailedKey01"
+        SettingsRepository.resetForTest(
+            SubtitleSettings(
+                aiRefineEnabled = true,
+                geminiApiKey = badKey,
+                geminiApiKeys = listOf(badKey),
+                geminiModel = "gemini-3.1-flash-lite"
+            ),
+            quotaDate = "2026-12-28"
+        )
+        var calls = 0
+        val refiner = GeminiRefiner(
+            executeHttpOverride = { _, _, _ ->
+                calls++
+                GeminiHttpResponse(
+                    400,
+                    """{"error":{"code":400,"message":"API key not valid.","details":[{"reason":"API_KEY_INVALID"}]}}""",
+                    null
+                )
+            }
+        )
+
+        val first = refiner.refineDialogueBatch(
+            context = emptyList(),
+            targets = listOf(AiTargetItem(0, "Watch out!", "")),
+            sourceLanguage = SourceLanguage.ENGLISH
+        )
+        assertEquals(AiRefineResult.Skipped, first)
+        assertEquals(0L, refiner.cooldownRemainingMs())
+
+        // Lô kế tiếp khi key vẫn đang trong auth cooldown -> phải trả Skipped ngay để fallback HTTP, không trả RateLimited
+        val second = refiner.refineDialogueBatch(
+            context = emptyList(),
+            targets = listOf(AiTargetItem(0, "Stay back!", "")),
+            sourceLanguage = SourceLanguage.ENGLISH
+        )
+        assertEquals(AiRefineResult.Skipped, second)
+        assertEquals(0L, refiner.cooldownRemainingMs())
+        assertEquals(1, calls)
+    }
+
+    @Test
+    fun `parseBatchRawText strips bold markdown and Vietnamese label prefixes in non-streaming mode`() {
+        val targets = listOf(
+            AiTargetItem(0, "Don't leave me!", ""),
+            AiTargetItem(1, "Wait right here.", "")
+        )
+        val raw = """
+            [0] **Đừng bỏ em lại!**
+            [1] Bản dịch: "Đợi ở đây nhé."
+        """.trimIndent()
+
+        val parsed = GeminiRefiner.parseBatchRawText(
+            rawText = raw,
+            targets = targets,
+            sourceLanguage = SourceLanguage.ENGLISH,
+            includeTechRules = false
+        )
+        assertEquals("Đừng bỏ em lại!", parsed[0])
+        assertEquals("Đợi ở đây nhé.", parsed[1])
+    }
 }

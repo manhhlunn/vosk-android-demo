@@ -6,6 +6,8 @@ import android.content.res.Configuration
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.view.Gravity
 import android.view.View
@@ -47,10 +49,23 @@ class OverlayWindowController(
         val placedAbove: Boolean
     )
 
+    internal data class ClampedLayout(
+        val x: Int,
+        val y: Int,
+        val width: Int
+    )
+
+    internal data class OcrResizeResult(
+        val x: Int,
+        val width: Int,
+        val height: Int
+    )
+
     companion object {
         private const val TAG = "AITranslator"
         private const val ADJACENT_HYSTERESIS_DP = 32f
-        private const val OCR_RESIZE_HANDLE_HIT_DP = 56f
+        private const val OCR_RESIZE_HANDLE_HIT_DP = 40f
+        private const val OCR_MIN_BOX_SIZE_DP = 136f
 
         /**
          * Quyết định đặt overlay ở dưới hay trên khung Live Caption có trễ (hysteresis)
@@ -74,9 +89,78 @@ class OverlayWindowController(
                 currentlyAbove -> !fitsBelowComfortably && (captionTop >= overlayHeight / 2 || !fitsBelow)
                 else -> !fitsBelow
             }
+            val rawY = if (placeAbove) aboveY else belowY
+            val maxY = (screenHeight - overlayHeight).coerceAtLeast(0)
             return AdjacentPlacement(
-                targetY = if (placeAbove) aboveY else belowY,
+                targetY = rawY.coerceIn(0, maxY),
                 placedAbove = placeAbove
+            )
+        }
+
+        internal fun computeFullCoverTargetY(
+            captionTop: Int,
+            captionHeight: Int,
+            measuredOverlayHeight: Int,
+            screenHeight: Int
+        ): Int {
+            val effectiveH = maxOf(captionHeight, measuredOverlayHeight.coerceAtLeast(0))
+            return captionTop.coerceIn(0, (screenHeight - effectiveH).coerceAtLeast(0))
+        }
+
+        internal fun estimateSubtitleOverlayHeightPx(
+            maxSubtitleLines: Int,
+            textSizeSp: Float,
+            scaledDensity: Float,
+            density: Float,
+            isLandscape: Boolean
+        ): Int {
+            val effectiveLines = if (isLandscape) {
+                minOf(maxSubtitleLines, 2).coerceAtLeast(1)
+            } else {
+                maxSubtitleLines.coerceIn(2, 4)
+            }
+            val lineHeightPx = textSizeSp * SUBTITLE_LINE_HEIGHT_MULTIPLIER * scaledDensity
+            val chromePx = 40f * density
+            return (lineHeightPx * effectiveLines + chromePx)
+                .toInt()
+                .coerceAtLeast((64f * density).toInt())
+        }
+
+        internal fun clampOverlayLayout(
+            x: Int,
+            y: Int,
+            paramsWidth: Int,
+            gravity: Int,
+            measuredWidth: Int,
+            measuredHeight: Int,
+            screenWidth: Int,
+            screenHeight: Int
+        ): ClampedLayout {
+            val safeScreenW = screenWidth.coerceAtLeast(1)
+            val safeScreenH = screenHeight.coerceAtLeast(1)
+            val clampedParamsWidth = if (paramsWidth > 0) {
+                paramsWidth.coerceAtMost(safeScreenW)
+            } else {
+                paramsWidth
+            }
+            val effectiveWidth = if (clampedParamsWidth > 0) {
+                clampedParamsWidth
+            } else {
+                measuredWidth.coerceAtMost(safeScreenW)
+            }
+            val (clampedX, clampedY) = clampOverlayPosition(
+                x = x,
+                y = y,
+                gravity = gravity,
+                viewWidth = effectiveWidth,
+                viewHeight = measuredHeight,
+                screenWidth = safeScreenW,
+                screenHeight = safeScreenH
+            )
+            return ClampedLayout(
+                x = clampedX,
+                y = clampedY,
+                width = clampedParamsWidth
             )
         }
 
@@ -169,14 +253,23 @@ class OverlayWindowController(
             dy: Int,
             minSize: Int,
             screenWidth: Int,
-            screenHeight: Int
-        ): Pair<Int, Int> {
+            screenHeight: Int,
+            isRtl: Boolean = false
+        ): OcrResizeResult {
             val effectiveMin = minSize.coerceAtMost(minOf(screenWidth, screenHeight)).coerceAtLeast(1)
-            val maxW = (screenWidth - x).coerceAtLeast(effectiveMin)
             val maxH = (screenHeight - y).coerceAtLeast(effectiveMin)
-            val nextW = (width + dx).coerceIn(effectiveMin, maxW)
             val nextH = (height + dy).coerceIn(effectiveMin, maxH)
-            return nextW to nextH
+            return if (isRtl) {
+                val rightEdge = (x + width).coerceAtMost(screenWidth)
+                val maxW = rightEdge.coerceAtLeast(effectiveMin)
+                val nextW = (width - dx).coerceIn(effectiveMin, maxW)
+                val nextX = (rightEdge - nextW).coerceIn(0, (screenWidth - nextW).coerceAtLeast(0))
+                OcrResizeResult(x = nextX, width = nextW, height = nextH)
+            } else {
+                val maxW = (screenWidth - x).coerceAtLeast(effectiveMin)
+                val nextW = (width + dx).coerceIn(effectiveMin, maxW)
+                OcrResizeResult(x = x, width = nextW, height = nextH)
+            }
         }
     }
 
@@ -238,6 +331,12 @@ class OverlayWindowController(
 
     private var selectorContainer: OverlayDragContainer? = null
     private var selectorLifecycleOwner: CustomLifecycleOwner? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var pendingSelectorConfirm: Runnable? = null
+    private var pendingHeightAdjustRunnable: Runnable? = null
+
+    val isOcrSelectorOpen: Boolean
+        get() = selectorContainer != null
 
     private val _isLiveCaptionPinned = MutableStateFlow(false)
     val isLiveCaptionPinned: StateFlow<Boolean> = _isLiveCaptionPinned.asStateFlow()
@@ -291,10 +390,12 @@ class OverlayWindowController(
 
     private fun currentMeasuredSize(screenW: Int): Pair<Int, Int> {
         val density = context.resources.displayMetrics.density
-        val measuredW = if (this::overlayContainer.isInitialized && overlayContainer.width > 0) {
-            overlayContainer.width
+        val measuredW = if (this::overlayParams.isInitialized && overlayParams.width > 0) {
+            overlayParams.width.coerceAtMost(screenW)
+        } else if (this::overlayContainer.isInitialized && overlayContainer.width > 0) {
+            overlayContainer.width.coerceAtMost(screenW)
         } else {
-            overlayParams.width.takeIf { it > 0 } ?: (screenW * defaultWidthFactor()).toInt()
+            (screenW * defaultWidthFactor()).toInt()
         }
         val measuredH = if (this::overlayContainer.isInitialized && overlayContainer.height > 0) {
             overlayContainer.height
@@ -308,17 +409,19 @@ class OverlayWindowController(
         if (!this::overlayParams.isInitialized) return
         val (screenW, screenH) = screenSize()
         val (measuredW, measuredH) = currentMeasuredSize(screenW)
-        val (clampedX, clampedY) = clampOverlayPosition(
+        val clamped = clampOverlayLayout(
             x = overlayParams.x,
             y = overlayParams.y,
+            paramsWidth = overlayParams.width,
             gravity = overlayParams.gravity,
-            viewWidth = measuredW,
-            viewHeight = measuredH,
+            measuredWidth = measuredW,
+            measuredHeight = measuredH,
             screenWidth = screenW,
             screenHeight = screenH
         )
-        overlayParams.x = clampedX
-        overlayParams.y = clampedY
+        overlayParams.width = clamped.width
+        overlayParams.x = clamped.x
+        overlayParams.y = clamped.y
     }
 
     fun initMainOverlay() {
@@ -340,7 +443,7 @@ class OverlayWindowController(
             setContent {
                 val subtitleState by translationPipeline.subtitle.collectAsState()
                 val visualSnapshot by overlayVisualSettingsFlow.collectAsState(
-                    initial = OverlayVisualSnapshot.from(SettingsRepository.settings.value)
+                    initial = OverlayVisualSnapshot.from(currentSettings)
                 )
                 val settings = remember(visualSnapshot) { visualSnapshot.toDisplaySettings() }
                 val mode by activeModeFlow.collectAsState()
@@ -393,6 +496,14 @@ class OverlayWindowController(
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 )
             )
+            addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+                val newH = bottom - top
+                val oldH = oldBottom - oldTop
+                val widthChanged = (right - left) != (oldRight - oldLeft)
+                if (newH > 0 && (newH != oldH || widthChanged)) {
+                    onOverlayHeightChanged(newH, widthChanged)
+                }
+            }
         }
 
         clampOverlayParams()
@@ -448,12 +559,15 @@ class OverlayWindowController(
                 val fullWidthThreshold = (screenW * 0.96f).toInt()
                 val currentW = if (overlayParams.width > 0) overlayParams.width else overlayContainer.width
                 if (currentW >= fullWidthThreshold) {
-                    val newWidth = (screenW * defaultWidthFactor()).toInt().coerceAtLeast(1)
+                    val newWidth = (screenW * defaultWidthFactor()).toInt().coerceIn(1, screenW)
                     overlayParams.width = newWidth
                     val horizontalGravity = overlayParams.gravity and Gravity.HORIZONTAL_GRAVITY_MASK
                     if (horizontalGravity != Gravity.CENTER_HORIZONTAL) {
-                        overlayParams.x += (currentW - newWidth) / 2
+                        overlayParams.x += (currentW.coerceAtMost(screenW) - newWidth) / 2
                     }
+                    clampOverlayParams()
+                    safeUpdateOverlayView(overlayContainer, overlayParams)
+                } else if (overlayParams.width > screenW) {
                     clampOverlayParams()
                     safeUpdateOverlayView(overlayContainer, overlayParams)
                 }
@@ -530,10 +644,38 @@ class OverlayWindowController(
         applyLiveCaptionBounds(bounds, force = false)
     }
 
+    private fun onOverlayHeightChanged(newHeight: Int, widthChanged: Boolean = false) {
+        if (!isOverlayAttached || !this::overlayParams.isInitialized || _isDragging.value) return
+        val (_, screenH) = screenSize()
+        val isUnpinnedLiveCaption = activeModeFlow.value == TranslationMode.LIVE_CAPTION && !_isLiveCaptionPinned.value
+        val overflowsScreen = overlayParams.y + newHeight > screenH
+        if (!isUnpinnedLiveCaption && !overflowsScreen && !widthChanged) return
+
+        pendingHeightAdjustRunnable?.let { mainHandler.removeCallbacks(it) }
+        val task = Runnable {
+            pendingHeightAdjustRunnable = null
+            if (!isOverlayAttached || !this::overlayParams.isInitialized || _isDragging.value) return@Runnable
+            if (activeModeFlow.value == TranslationMode.LIVE_CAPTION && !_isLiveCaptionPinned.value) {
+                lastLiveCaptionBounds?.let { applyLiveCaptionBounds(it, force = false) }
+            } else {
+                val oldX = overlayParams.x
+                val oldY = overlayParams.y
+                val oldW = overlayParams.width
+                clampOverlayParams()
+                if (overlayParams.x != oldX || overlayParams.y != oldY || overlayParams.width != oldW) {
+                    safeUpdateOverlayView(overlayContainer, overlayParams)
+                }
+            }
+        }
+        pendingHeightAdjustRunnable = task
+        mainHandler.post(task)
+    }
+
     private fun applyLiveCaptionBounds(b: Rect, force: Boolean) {
         if (!this::overlayParams.isInitialized || !this::overlayContainer.isInitialized) return
         try {
-            val style = SettingsRepository.settings.value.liveCaptionDisplayStyle
+            val settings = SettingsRepository.settings.value
+            val style = settings.liveCaptionDisplayStyle
             val density = context.resources.displayMetrics.density
             val (screenWidth, screenHeight) = screenSize()
 
@@ -541,12 +683,27 @@ class OverlayWindowController(
             if (style == LiveCaptionDisplayStyle.FULL_COVER) {
                 isAdjacentPlacedAbove = false
                 _minCoverHeightPx.value = b.height()
-                targetY = b.top.coerceIn(0, (screenHeight - b.height()).coerceAtLeast(0))
+                val measuredOverlayH = overlayContainer.height.takeIf { it > 0 } ?: 0
+                targetY = computeFullCoverTargetY(
+                    captionTop = b.top,
+                    captionHeight = b.height(),
+                    measuredOverlayHeight = measuredOverlayH,
+                    screenHeight = screenHeight
+                )
             } else {
                 _minCoverHeightPx.value = 0
                 val gapPx = (6 * density).toInt()
                 val hysteresisPx = (ADJACENT_HYSTERESIS_DP * density).toInt()
-                val measuredHeight = overlayContainer.height.takeIf { it > 0 } ?: (110 * density).toInt()
+                val isLandscape = context.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+                val scaledDensity = density * context.resources.configuration.fontScale
+                val measuredHeight = overlayContainer.height.takeIf { it > 0 }
+                    ?: estimateSubtitleOverlayHeightPx(
+                        maxSubtitleLines = settings.maxSubtitleLines,
+                        textSizeSp = settings.textSize,
+                        scaledDensity = scaledDensity,
+                        density = density,
+                        isLandscape = isLandscape
+                    )
                 val placement = chooseAdjacentPlacement(
                     captionTop = b.top,
                     captionBottom = b.bottom,
@@ -562,8 +719,12 @@ class OverlayWindowController(
 
             val clampedWidth = b.width().coerceIn(1, screenWidth)
             val clampedX = b.left.coerceIn(0, (screenWidth - clampedWidth).coerceAtLeast(0))
+            val clippingBottom = overlayContainer.height > 0 &&
+                overlayParams.y + overlayContainer.height > screenHeight &&
+                targetY < overlayParams.y
 
             val posChanged = force ||
+                clippingBottom ||
                 (overlayParams.gravity and Gravity.VERTICAL_GRAVITY_MASK) != Gravity.TOP ||
                 abs(overlayParams.x - clampedX) > 8 ||
                 abs(overlayParams.y - targetY) > 8 ||
@@ -609,7 +770,7 @@ class OverlayWindowController(
         val currentSettings = SettingsRepository.settings.value
         val (screenW, screenH) = screenSize()
         val density = context.resources.displayMetrics.density
-        val minSize = (100 * density).toInt().coerceAtMost(minOf(screenW, screenH))
+        val minSize = (OCR_MIN_BOX_SIZE_DP * density).toInt().coerceAtMost(minOf(screenW, screenH))
 
         val initialWidth = currentSettings.ocrWidth.coerceIn(minSize, screenW)
         val initialHeight = currentSettings.ocrHeight.coerceIn(minSize, screenH)
@@ -632,6 +793,7 @@ class OverlayWindowController(
         }
 
         var isResizing = false
+        var isResizingRtl = false
         val handleHitPx = OCR_RESIZE_HANDLE_HIT_DP * density
 
         val container = OverlayDragContainer(
@@ -641,6 +803,7 @@ class OverlayWindowController(
                 val viewW = activeView?.width?.takeIf { it > 0 } ?: params.width
                 val viewH = activeView?.height?.takeIf { it > 0 } ?: params.height
                 val isRtl = activeView?.layoutDirection == View.LAYOUT_DIRECTION_RTL
+                isResizingRtl = isRtl
                 isResizing = isInResizeHandle(
                     localX = downLocalX,
                     localY = downLocalY,
@@ -653,8 +816,8 @@ class OverlayWindowController(
             onDragDelta = { dx, dy ->
                 val (curW, curH) = screenSize()
                 if (isResizing) {
-                    val minPx = (100 * density).toInt()
-                    val (nextW, nextH) = computeOcrResize(
+                    val minPx = (OCR_MIN_BOX_SIZE_DP * density).toInt()
+                    val resized = computeOcrResize(
                         x = params.x,
                         y = params.y,
                         width = params.width,
@@ -663,10 +826,12 @@ class OverlayWindowController(
                         dy = dy,
                         minSize = minPx,
                         screenWidth = curW,
-                        screenHeight = curH
+                        screenHeight = curH,
+                        isRtl = isResizingRtl
                     )
-                    params.width = nextW
-                    params.height = nextH
+                    params.x = resized.x
+                    params.width = resized.width
+                    params.height = resized.height
                 } else {
                     val (nextX, nextY) = computeOcrMove(
                         x = params.x,
@@ -685,22 +850,29 @@ class OverlayWindowController(
             },
             onDragEnd = {
                 if (isResizing) {
+                    val savedX = params.x
                     val savedW = params.width
                     val savedH = params.height
-                    SettingsRepository.update { it.copy(ocrWidth = savedW, ocrHeight = savedH) }
+                    SettingsRepository.update {
+                        it.copy(ocrX = savedX, ocrWidth = savedW, ocrHeight = savedH)
+                    }
                 } else {
                     val savedX = params.x
                     val savedY = params.y
                     SettingsRepository.update { it.copy(ocrX = savedX, ocrY = savedY) }
                 }
                 isResizing = false
+                isResizingRtl = false
             }
         )
 
+        var confirmed = false
         val selectorComposeView = ComposeView(context).apply {
             setContent {
                 OcrSelectorOverlayContent(
                     onConfirmStart = {
+                        if (confirmed) return@OcrSelectorOverlayContent
+                        confirmed = true
                         val location = IntArray(2)
                         container.getLocationOnScreen(location)
                         val rect = Rect(
@@ -709,8 +881,14 @@ class OverlayWindowController(
                             location[0] + container.width,
                             location[1] + container.height
                         )
-                        removeSelectorViewSafely()
-                        onRegionConfirmed(rect)
+                        val confirmTask = Runnable {
+                            pendingSelectorConfirm = null
+                            if (selectorContainer !== container) return@Runnable
+                            removeSelectorViewSafely()
+                            onRegionConfirmed(rect)
+                        }
+                        pendingSelectorConfirm = confirmTask
+                        mainHandler.post(confirmTask)
                     }
                 )
             }
@@ -749,6 +927,8 @@ class OverlayWindowController(
     }
 
     fun removeSelectorViewSafely() {
+        pendingSelectorConfirm?.let { mainHandler.removeCallbacks(it) }
+        pendingSelectorConfirm = null
         val view = selectorContainer
         selectorContainer = null
         if (view != null) {
@@ -768,10 +948,13 @@ class OverlayWindowController(
         if (isOverlayAttached) {
             try {
                 windowManager.updateViewLayout(view, params)
+                return
+            } catch (_: IllegalArgumentException) {
+                isOverlayAttached = false
             } catch (e: Exception) {
                 Log.w(TAG, "updateViewLayout failed: ${e.message}")
+                return
             }
-            return
         }
         try {
             windowManager.addView(view, params)
@@ -803,6 +986,8 @@ class OverlayWindowController(
 
     fun destroy() {
         _isDragging.value = false
+        pendingHeightAdjustRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingHeightAdjustRunnable = null
         removeSelectorViewSafely()
         if (this::overlayContainer.isInitialized && isOverlayAttached) {
             try {

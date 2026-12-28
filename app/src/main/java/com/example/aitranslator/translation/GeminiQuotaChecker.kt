@@ -4,12 +4,16 @@ import android.util.Log
 import com.example.aitranslator.settings.SettingsRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.math.ceil
@@ -175,12 +179,17 @@ object GeminiQuotaChecker {
         apiKeys: List<String>,
         modelId: String
     ): List<GeminiKeyQuotaReport> = withContext(Dispatchers.IO) {
+        SettingsRepository.refreshQuotaDateIfNeeded()
         val cleanModel = modelId.trim().ifEmpty { SettingsRepository.DEFAULT_GEMINI_MODEL }
         val keys = apiKeys.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
-        keys.map { key -> probeSingleKey(key, cleanModel) }
+        keys.map { key ->
+            currentCoroutineContext().ensureActive()
+            probeSingleKey(key, cleanModel)
+        }
     }
 
-    private fun probeSingleKey(apiKey: String, modelId: String): GeminiKeyQuotaReport {
+    private suspend fun probeSingleKey(apiKey: String, modelId: String): GeminiKeyQuotaReport {
+        SettingsRepository.refreshQuotaDateIfNeeded()
         val fp = SettingsRepository.keyFingerprint(apiKey)
         val masked = SettingsRepository.maskApiKey(apiKey)
         val startedAt = System.currentTimeMillis()
@@ -188,19 +197,27 @@ object GeminiQuotaChecker {
         var attempts = 0
 
         while (attempts < 2) {
+            currentCoroutineContext().ensureActive()
             attempts++
-            try {
-                val payload = buildProbePayload(thinkingSetting)
-                val requestBody = payload.toRequestBody("application/json; charset=utf-8".toMediaType())
-                val url = "https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent"
-                val request = Request.Builder()
-                    .url(url)
-                    .addHeader("x-goog-api-key", apiKey)
-                    .addHeader("Content-Type", "application/json")
-                    .post(requestBody)
-                    .build()
+            val payload = buildProbePayload(thinkingSetting)
+            val requestBody = payload.toRequestBody("application/json; charset=utf-8".toMediaType())
+            val url = "https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent"
+            val request = Request.Builder()
+                .url(url)
+                .addHeader("x-goog-api-key", apiKey)
+                .addHeader("Content-Type", "application/json")
+                .post(requestBody)
+                .build()
 
-                client.newCall(request).execute().use { response ->
+            val call = client.newCall(request)
+            val job = currentCoroutineContext()[Job]
+            val cancelHandle = job?.invokeOnCompletion { cause ->
+                if (cause is CancellationException) {
+                    call.cancel()
+                }
+            }
+            try {
+                call.execute().use { response ->
                     val bodyStr = response.body.string()
                     val retryHeader = response.header("Retry-After")
                     if (
@@ -238,6 +255,24 @@ object GeminiQuotaChecker {
                 }
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: IOException) {
+                if (job?.isCancelled == true) {
+                    throw CancellationException("Gemini quota probe cancelled", e)
+                }
+                Log.w(TAG, "Probe key failed: ${e.message}")
+                val latency = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
+                val currentSettings = SettingsRepository.settings.value
+                return GeminiKeyQuotaReport(
+                    keyFingerprint = fp,
+                    maskedKey = masked,
+                    modelId = modelId,
+                    usedToday = currentSettings.callsTodayForKey(apiKey),
+                    dailyLimit = currentSettings.aiDailyLimit,
+                    status = GeminiKeyProbeStatus.ERROR,
+                    latencyMs = latency,
+                    retryAfterSeconds = null,
+                    detailMessage = "Lỗi kết nối: ${e.message ?: "Không xác định"}"
+                )
             } catch (e: Exception) {
                 Log.w(TAG, "Probe key failed: ${e.message}")
                 val latency = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
@@ -253,6 +288,8 @@ object GeminiQuotaChecker {
                     retryAfterSeconds = null,
                     detailMessage = "Lỗi kết nối: ${e.message ?: "Không xác định"}"
                 )
+            } finally {
+                cancelHandle?.dispose()
             }
         }
 

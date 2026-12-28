@@ -33,6 +33,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -98,6 +99,15 @@ internal fun LocalAiSection(
     }
 
     var modelMenuExpanded by remember { mutableStateOf(false) }
+    val isBusyTransfer = downloadState is LocalModelDownloadState.Downloading ||
+        downloadState is LocalModelDownloadState.Importing
+    val canEditConfig = !isServiceRunning
+    val canMutateLocalModel = canEditConfig && !isTestingLocalModel && !isBusyTransfer
+    val effectiveModelMenuExpanded = modelMenuExpanded && canMutateLocalModel
+
+    LaunchedEffect(canMutateLocalModel) {
+        if (!canMutateLocalModel) modelMenuExpanded = false
+    }
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -155,6 +165,7 @@ internal fun LocalAiSection(
                 ModeChoiceButton(
                     label = pref.displayName,
                     selected = settings.localLlmBackend == pref,
+                    enabled = canMutateLocalModel,
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 44.dp)
@@ -165,28 +176,31 @@ internal fun LocalAiSection(
         }
 
         ExposedDropdownMenuBox(
-            expanded = modelMenuExpanded,
-            onExpandedChange = { modelMenuExpanded = !modelMenuExpanded },
+            expanded = effectiveModelMenuExpanded,
+            onExpandedChange = {
+                if (canMutateLocalModel) modelMenuExpanded = !modelMenuExpanded
+            },
             modifier = Modifier.fillMaxWidth()
         ) {
             OutlinedTextField(
                 value = activeLabel,
                 onValueChange = {},
                 readOnly = true,
+                enabled = canMutateLocalModel,
                 singleLine = true,
                 label = { Text("Model AI Local (.litertlm)") },
                 trailingIcon = {
-                    ExposedDropdownMenuDefaults.TrailingIcon(expanded = modelMenuExpanded)
+                    ExposedDropdownMenuDefaults.TrailingIcon(expanded = effectiveModelMenuExpanded)
                 },
                 modifier = Modifier
                     .fillMaxWidth()
                     .menuAnchor(
                         type = ExposedDropdownMenuAnchorType.PrimaryNotEditable,
-                        enabled = true
+                        enabled = canMutateLocalModel
                     )
             )
             ExposedDropdownMenu(
-                expanded = modelMenuExpanded,
+                expanded = effectiveModelMenuExpanded,
                 onDismissRequest = { modelMenuExpanded = false }
             ) {
                 LocalLlmModelCatalog.presets.forEach { preset ->
@@ -233,11 +247,16 @@ internal fun LocalAiSection(
                             }
                         },
                         onClick = {
-                            SettingsRepository.update {
-                                it.copy(
-                                    localLlmModelId = preset.id,
-                                    localLlmCustomModelPath = ""
-                                )
+                            if (canMutateLocalModel) {
+                                if (settings.localLlmModelId != preset.id) {
+                                    localModelManager.clearError()
+                                }
+                                SettingsRepository.update {
+                                    it.copy(
+                                        localLlmModelId = preset.id,
+                                        localLlmCustomModelPath = ""
+                                    )
+                                }
                             }
                             modelMenuExpanded = false
                         }
@@ -269,11 +288,19 @@ internal fun LocalAiSection(
                             }
                         },
                         onClick = {
-                            SettingsRepository.update {
-                                it.copy(
-                                    localLlmModelId = LocalLlmModelCatalog.CUSTOM_MODEL_ID,
-                                    localLlmCustomModelPath = file.absolutePath
-                                )
+                            if (canMutateLocalModel) {
+                                if (
+                                    settings.localLlmModelId != LocalLlmModelCatalog.CUSTOM_MODEL_ID ||
+                                    settings.localLlmCustomModelPath != file.absolutePath
+                                ) {
+                                    localModelManager.clearError()
+                                }
+                                SettingsRepository.update {
+                                    it.copy(
+                                        localLlmModelId = LocalLlmModelCatalog.CUSTOM_MODEL_ID,
+                                        localLlmCustomModelPath = file.absolutePath
+                                    )
+                                }
                             }
                             modelMenuExpanded = false
                         }
@@ -299,6 +326,13 @@ internal fun LocalAiSection(
         when (downloadState) {
             is LocalModelDownloadState.Downloading -> {
                 val pct = (downloadState.progressFraction * 100f).toInt()
+                val downloadingLabel = LocalLlmModelCatalog.findById(downloadState.modelId)?.displayName
+                    ?: downloadState.modelId
+                val downloadPrefix = if (downloadState.modelId != settings.localLlmModelId) {
+                    "Đang tải $downloadingLabel: "
+                } else {
+                    "Đang tải: "
+                }
                 LinearProgressIndicator(
                     progress = { downloadState.progressFraction },
                     modifier = Modifier.fillMaxWidth()
@@ -309,7 +343,7 @@ internal fun LocalAiSection(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "Đang tải: ${formatBytesSize(downloadState.downloadedBytes)} / ${formatBytesSize(downloadState.totalBytes)} ($pct%)",
+                        text = "$downloadPrefix${formatBytesSize(downloadState.downloadedBytes)} / ${formatBytesSize(downloadState.totalBytes)} ($pct%)",
                         style = MaterialTheme.typography.bodySmall,
                         color = Color(0xFF1565C0),
                         modifier = Modifier.weight(1f)
@@ -333,19 +367,21 @@ internal fun LocalAiSection(
             }
 
             is LocalModelDownloadState.Error -> {
-                Text(
-                    text = "⚠️ ${downloadState.message}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Color(0xFFD32F2F),
-                    modifier = Modifier.fillMaxWidth()
-                )
+                if (
+                    downloadState.modelId == settings.localLlmModelId ||
+                    downloadState.modelId == LocalLlmModelCatalog.CUSTOM_MODEL_ID
+                ) {
+                    Text(
+                        text = "⚠️ ${downloadState.message}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFFD32F2F),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
             }
 
             LocalModelDownloadState.Idle -> Unit
         }
-
-        val isBusyTransfer = downloadState is LocalModelDownloadState.Downloading ||
-            downloadState is LocalModelDownloadState.Importing
 
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -354,7 +390,7 @@ internal fun LocalAiSection(
         ) {
             if (activeFile == null && selectedPreset != null) {
                 Button(
-                    enabled = !isBusyTransfer,
+                    enabled = canMutateLocalModel,
                     onClick = { onDownloadPreset(selectedPreset) },
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                     modifier = Modifier.weight(1f)
@@ -363,7 +399,7 @@ internal fun LocalAiSection(
                 }
             } else if (activeFile != null) {
                 Button(
-                    enabled = !isBusyTransfer && !isTestingLocalModel && !isServiceRunning,
+                    enabled = canMutateLocalModel,
                     onClick = onTestLocalModel,
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                     modifier = Modifier.weight(1f)
@@ -375,7 +411,7 @@ internal fun LocalAiSection(
                     )
                 }
                 OutlinedButton(
-                    enabled = !isBusyTransfer && !isTestingLocalModel && !isServiceRunning,
+                    enabled = canMutateLocalModel,
                     onClick = onDeleteActiveModel,
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFD32F2F)),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
@@ -385,21 +421,12 @@ internal fun LocalAiSection(
             }
 
             OutlinedButton(
-                enabled = !isBusyTransfer,
+                enabled = canMutateLocalModel,
                 onClick = onImportCustomModel,
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
             ) {
                 Text("Nhập .litertlm", fontSize = 12.sp, maxLines = 1)
             }
-        }
-
-        if (isServiceRunning && activeFile != null) {
-            Text(
-                text = "Dừng dịch trước nếu muốn thử model hoặc xóa file model.",
-                style = MaterialTheme.typography.bodySmall,
-                color = Color.Gray,
-                modifier = Modifier.fillMaxWidth()
-            )
         }
 
         if (localTestStatus != null) {
@@ -436,7 +463,7 @@ internal fun LocalAiSection(
                 fontWeight = FontWeight.SemiBold
             )
             TextButton(
-                enabled = !isDefaultLocalBatch,
+                enabled = canEditConfig && !isDefaultLocalBatch,
                 onClick = {
                     SettingsRepository.update {
                         it.copy(
@@ -461,6 +488,7 @@ internal fun LocalAiSection(
         )
         Slider(
             value = settings.localTriggerWords.toFloat(),
+            enabled = canEditConfig,
             onValueChange = { value ->
                 val words = value.roundToInt().coerceIn(6, 24)
                 SettingsRepository.update(persist = false) { it.copy(localTriggerWords = words) }
@@ -480,6 +508,7 @@ internal fun LocalAiSection(
         )
         Slider(
             value = settings.localBatchSize.toFloat(),
+            enabled = canEditConfig,
             onValueChange = { value ->
                 val batch = value.roundToInt().coerceIn(1, 4)
                 SettingsRepository.update(persist = false) { it.copy(localBatchSize = batch) }
@@ -504,6 +533,7 @@ internal fun LocalAiSection(
         )
         Slider(
             value = settings.localIdleFlushMs.toFloat(),
+            enabled = canEditConfig,
             onValueChange = { value ->
                 val ms = ((value / 50f).roundToInt() * 50L).coerceIn(50L, 1_500L)
                 SettingsRepository.update(persist = false) { it.copy(localIdleFlushMs = ms) }
@@ -519,6 +549,7 @@ internal fun LocalAiSection(
             title = "Tính từ đang nói dở (draft) để cắt sớm",
             subtitle = "Mặc định tắt vì AI Local xả câu lẻ nhanh ($localIdleLabel); bật nếu bạn tăng thời gian chờ gom cao hơn",
             checked = settings.localCountDraftTowardsWords,
+            enabled = canEditConfig,
             onCheckedChange = { checked ->
                 SettingsRepository.update { it.copy(localCountDraftTowardsWords = checked) }
             }
@@ -544,7 +575,8 @@ private fun readTotalRamGb(context: Context): Int {
     }
 }
 
-private fun formatBytesSize(bytes: Long): String {
+internal fun formatBytesSize(bytes: Long): String {
+    if (bytes <= 0L) return "0 MB"
     val gb = bytes.toDouble() / (1024.0 * 1024.0 * 1024.0)
     return if (gb >= 1.0) {
         String.format(Locale.US, "%.2f GB", gb)

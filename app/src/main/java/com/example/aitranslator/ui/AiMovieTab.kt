@@ -33,6 +33,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -52,7 +53,6 @@ import com.example.aitranslator.settings.SettingsRepository
 import com.example.aitranslator.settings.SubtitleSettings
 import com.example.aitranslator.settings.TranslationMode
 import kotlin.math.roundToInt
-import com.example.aitranslator.translation.AiDialogueBatcher
 import com.example.aitranslator.translation.GeminiKeyProbeStatus
 import com.example.aitranslator.translation.GeminiKeyQuotaReport
 import com.example.aitranslator.translation.GeminiModelFetcher
@@ -66,6 +66,7 @@ import com.example.aitranslator.translation.LocalModelManager
 internal fun AiMovieTab(
     settings: SubtitleSettings,
     isServiceRunning: Boolean,
+    onStopTranslation: () -> Unit,
     isFetchingGeminiModels: Boolean,
     geminiModelStatus: String?,
     isCheckingQuota: Boolean,
@@ -90,6 +91,16 @@ internal fun AiMovieTab(
     var newApiKeyInput by remember { mutableStateOf("") }
     var showNewApiKey by remember { mutableStateOf(false) }
     var keyActionNotice by remember { mutableStateOf<String?>(null) }
+    val canEditConfig = !isServiceRunning
+    val effectiveGenreMenuExpanded = genreMenuExpanded && canEditConfig
+    val effectiveGeminiModelMenuExpanded = geminiModelMenuExpanded && canEditConfig
+
+    LaunchedEffect(canEditConfig) {
+        if (!canEditConfig) {
+            genreMenuExpanded = false
+            geminiModelMenuExpanded = false
+        }
+    }
 
     val selectedGenre = settings.movieGenre
     val apiKeys = settings.effectiveGeminiApiKeys
@@ -125,6 +136,13 @@ internal fun AiMovieTab(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        if (isServiceRunning) {
+            RunningConfigLockBanner(
+                message = "Đang dịch · Dừng dịch trước khi thay đổi cấu hình Phim & AI.",
+                onStopTranslation = onStopTranslation
+            )
+        }
+
         Surface(
             shape = RoundedCornerShape(14.dp),
             color = MaterialTheme.colorScheme.surface,
@@ -142,33 +160,37 @@ internal fun AiMovieTab(
                     title = "Chế độ Phim / Hội thoại",
                     subtitle = "Chống nháy nháp, từ điển khẩu ngữ phim, tự ẩn khi im lặng",
                     checked = settings.movieMode,
+                    enabled = canEditConfig,
                     onCheckedChange = { checked -> SettingsRepository.update { it.copy(movieMode = checked) } }
                 )
 
                 Spacer(modifier = Modifier.height(10.dp))
 
                 ExposedDropdownMenuBox(
-                    expanded = genreMenuExpanded,
-                    onExpandedChange = { genreMenuExpanded = !genreMenuExpanded },
+                    expanded = effectiveGenreMenuExpanded,
+                    onExpandedChange = {
+                        if (canEditConfig) genreMenuExpanded = !genreMenuExpanded
+                    },
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     OutlinedTextField(
                         value = selectedGenre.displayName,
                         onValueChange = {},
                         readOnly = true,
+                        enabled = canEditConfig,
                         label = { Text("Thể loại phim / Phong cách xưng hô") },
                         trailingIcon = {
-                            ExposedDropdownMenuDefaults.TrailingIcon(expanded = genreMenuExpanded)
+                            ExposedDropdownMenuDefaults.TrailingIcon(expanded = effectiveGenreMenuExpanded)
                         },
                         modifier = Modifier
                             .fillMaxWidth()
                             .menuAnchor(
                                 type = ExposedDropdownMenuAnchorType.PrimaryNotEditable,
-                                enabled = true
+                                enabled = canEditConfig
                             )
                     )
                     ExposedDropdownMenu(
-                        expanded = genreMenuExpanded,
+                        expanded = effectiveGenreMenuExpanded,
                         onDismissRequest = { genreMenuExpanded = false }
                     ) {
                         MovieGenre.entries.forEach { genre ->
@@ -192,7 +214,9 @@ internal fun AiMovieTab(
                                     }
                                 },
                                 onClick = {
-                                    SettingsRepository.update { it.copy(movieGenreCode = genre.code) }
+                                    if (canEditConfig) {
+                                        SettingsRepository.update { it.copy(movieGenreCode = genre.code) }
+                                    }
                                     genreMenuExpanded = false
                                 }
                             )
@@ -226,6 +250,7 @@ internal fun AiMovieTab(
                     GeminiApiKeysSection(
                         settings = settings,
                         apiKeys = apiKeys,
+                        enabled = canEditConfig,
                         newApiKeyInput = newApiKeyInput,
                         showNewApiKey = showNewApiKey,
                         keyActionNotice = keyActionNotice,
@@ -238,6 +263,7 @@ internal fun AiMovieTab(
                         },
                         onToggleShowNewApiKey = { showNewApiKey = !showNewApiKey },
                         onAddApiKey = {
+                            if (!canEditConfig) return@GeminiApiKeysSection
                             val added = SettingsRepository.addGeminiApiKey(newApiKeyInput)
                             if (added) {
                                 newApiKeyInput = ""
@@ -248,6 +274,13 @@ internal fun AiMovieTab(
                         },
                         onCheckQuota = onCheckQuota,
                         onOpenAiStudioRateLimits = onOpenAiStudioRateLimits
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Lưu ý: Nút \"Kiểm tra hạn mức\" kiểm tra tính hợp lệ của key qua ${settings.geminiModel} (REST), còn Live Translate truyền âm thanh trực tiếp qua gemini-4-live-translate (WebSocket).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color.Gray,
+                        modifier = Modifier.fillMaxWidth()
                     )
                 }
             }
@@ -287,8 +320,45 @@ internal fun AiMovieTab(
                     title = "Bật dịch nâng cao (AI / Google HTTP)",
                     subtitle = aiSubtitle,
                     checked = settings.aiRefineEnabled,
+                    enabled = canEditConfig,
                     onCheckedChange = { checked -> SettingsRepository.update { it.copy(aiRefineEnabled = checked) } }
                 )
+
+                if (!settings.aiRefineEnabled && providerMode == AiProviderMode.LOCAL_ONLY) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = Color(0xFFFFF8E1),
+                        border = BorderStroke(1.dp, Color(0xFFFFE082)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "Chế độ Offline (AI Local) vẫn đang chặn Google HTTP — chỉ dùng ML Kit.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFF6D4C41),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 8.dp)
+                            )
+                            TextButton(
+                                enabled = canEditConfig,
+                                onClick = {
+                                    SettingsRepository.update { it.copy(aiProviderModeCode = AiProviderMode.AUTO.code) }
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Text("Bật lại HTTP", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                }
 
                 if (settings.aiRefineEnabled) {
                     Spacer(modifier = Modifier.height(10.dp))
@@ -314,6 +384,7 @@ internal fun AiMovieTab(
                                     ModeChoiceButton(
                                         label = mode.buttonLabel,
                                         selected = providerMode == mode,
+                                        enabled = canEditConfig,
                                         modifier = Modifier
                                             .weight(1f)
                                             .heightIn(min = 48.dp)
@@ -406,7 +477,7 @@ internal fun AiMovieTab(
                             fontWeight = FontWeight.SemiBold
                         )
                         TextButton(
-                            enabled = !isDefaultGeminiBatch,
+                            enabled = canEditConfig && !isDefaultGeminiBatch,
                             onClick = {
                                 SettingsRepository.update {
                                     it.copy(
@@ -431,6 +502,7 @@ internal fun AiMovieTab(
                     )
                     Slider(
                         value = settings.geminiTriggerWords.toFloat(),
+                        enabled = canEditConfig,
                         onValueChange = { value ->
                             val words = value.roundToInt().coerceIn(6, 30)
                             SettingsRepository.update(persist = false) { it.copy(geminiTriggerWords = words) }
@@ -450,6 +522,7 @@ internal fun AiMovieTab(
                     )
                     Slider(
                         value = settings.geminiBatchSize.toFloat(),
+                        enabled = canEditConfig,
                         onValueChange = { value ->
                             val batch = value.roundToInt().coerceIn(2, 6)
                             SettingsRepository.update(persist = false) { it.copy(geminiBatchSize = batch) }
@@ -474,6 +547,7 @@ internal fun AiMovieTab(
                     )
                     Slider(
                         value = settings.geminiIdleFlushMs.toFloat(),
+                        enabled = canEditConfig,
                         onValueChange = { value ->
                             val ms = ((value / 100f).roundToInt() * 100L).coerceIn(500L, 3_000L)
                             SettingsRepository.update(persist = false) { it.copy(geminiIdleFlushMs = ms) }
@@ -489,6 +563,7 @@ internal fun AiMovieTab(
                         title = "Tính từ đang nói dở (draft) để cắt sớm",
                         subtitle = "Khi câu đã xong + câu đang nói chạm ${settings.geminiTriggerWords} từ, cắt ngay câu đã xong gửi lên Gemini (không cắt giữa câu nháp)",
                         checked = settings.geminiCountDraftTowardsWords,
+                        enabled = canEditConfig,
                         onCheckedChange = { checked ->
                             SettingsRepository.update { it.copy(geminiCountDraftTowardsWords = checked) }
                         }
@@ -507,6 +582,7 @@ internal fun AiMovieTab(
                     GeminiApiKeysSection(
                         settings = settings,
                         apiKeys = apiKeys,
+                        enabled = canEditConfig,
                         newApiKeyInput = newApiKeyInput,
                         showNewApiKey = showNewApiKey,
                         keyActionNotice = keyActionNotice,
@@ -519,6 +595,7 @@ internal fun AiMovieTab(
                         },
                         onToggleShowNewApiKey = { showNewApiKey = !showNewApiKey },
                         onAddApiKey = {
+                            if (!canEditConfig) return@GeminiApiKeysSection
                             val added = SettingsRepository.addGeminiApiKey(newApiKeyInput)
                             if (added) {
                                 newApiKeyInput = ""
@@ -538,30 +615,33 @@ internal fun AiMovieTab(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         ExposedDropdownMenuBox(
-                            expanded = geminiModelMenuExpanded,
-                            onExpandedChange = { geminiModelMenuExpanded = !geminiModelMenuExpanded },
+                            expanded = effectiveGeminiModelMenuExpanded,
+                            onExpandedChange = {
+                                if (canEditConfig) geminiModelMenuExpanded = !geminiModelMenuExpanded
+                            },
                             modifier = Modifier.weight(1f)
                         ) {
                             OutlinedTextField(
                                 value = settings.geminiModel,
                                 onValueChange = {},
                                 readOnly = true,
+                                enabled = canEditConfig,
                                 singleLine = true,
                                 label = { Text("Model Gemini") },
                                 trailingIcon = {
                                     ExposedDropdownMenuDefaults.TrailingIcon(
-                                        expanded = geminiModelMenuExpanded
+                                        expanded = effectiveGeminiModelMenuExpanded
                                     )
                                 },
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .menuAnchor(
                                         type = ExposedDropdownMenuAnchorType.PrimaryNotEditable,
-                                        enabled = true
+                                        enabled = canEditConfig
                                     )
                             )
                             ExposedDropdownMenu(
-                                expanded = geminiModelMenuExpanded,
+                                expanded = effectiveGeminiModelMenuExpanded,
                                 onDismissRequest = { geminiModelMenuExpanded = false }
                             ) {
                                 selectableGeminiModels.forEach { modelId ->
@@ -600,7 +680,9 @@ internal fun AiMovieTab(
                                             }
                                         },
                                         onClick = {
-                                            SettingsRepository.update { it.copy(geminiModel = modelId) }
+                                            if (canEditConfig) {
+                                                SettingsRepository.update { it.copy(geminiModel = modelId) }
+                                            }
                                             geminiModelMenuExpanded = false
                                         }
                                     )
@@ -611,7 +693,7 @@ internal fun AiMovieTab(
                         Spacer(modifier = Modifier.width(8.dp))
 
                         OutlinedButton(
-                            enabled = !isFetchingGeminiModels && apiKeys.isNotEmpty(),
+                            enabled = canEditConfig && !isFetchingGeminiModels && apiKeys.isNotEmpty(),
                             onClick = onFetchGeminiModels
                         ) {
                             Text(if (isFetchingGeminiModels) "..." else "Tải mới")
@@ -645,11 +727,11 @@ internal fun AiMovieTab(
                         Text(
                             text = "💡 Gợi ý tối ưu cho phụ đề phim: chọn $suggestedBestModel (chạm để áp dụng)",
                             style = MaterialTheme.typography.bodySmall,
-                            color = Color(0xFF1565C0),
+                            color = if (canEditConfig) Color(0xFF1565C0) else Color.Gray,
                             fontWeight = FontWeight.Medium,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable {
+                                .clickable(enabled = canEditConfig) {
                                     SettingsRepository.update { it.copy(geminiModel = suggestedBestModel) }
                                 }
                                 .padding(vertical = 2.dp)
@@ -677,6 +759,7 @@ private fun GeminiKeyItemCard(
     index: Int,
     maskedKey: String,
     isPrimary: Boolean,
+    enabled: Boolean,
     usedToday: Int,
     report: GeminiKeyQuotaReport?,
     onSetPrimary: () -> Unit,
@@ -738,6 +821,7 @@ private fun GeminiKeyItemCard(
                 Row(horizontalArrangement = Arrangement.spacedBy(0.dp)) {
                     if (!isPrimary) {
                         TextButton(
+                            enabled = enabled,
                             onClick = onSetPrimary,
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                             modifier = Modifier.heightIn(min = 40.dp)
@@ -746,13 +830,14 @@ private fun GeminiKeyItemCard(
                         }
                     }
                     TextButton(
+                        enabled = enabled,
                         onClick = onRemove,
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                         modifier = Modifier.heightIn(min = 40.dp)
                     ) {
                         Text(
                             text = "Xóa",
-                            color = Color(0xFFD32F2F),
+                            color = if (enabled) Color(0xFFD32F2F) else Color.Gray,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium
                         )
@@ -870,6 +955,7 @@ private fun ModelRecommendationBadge(rec: GeminiModelRecommendation) {
 private fun GeminiApiKeysSection(
     settings: SubtitleSettings,
     apiKeys: List<String>,
+    enabled: Boolean,
     newApiKeyInput: String,
     showNewApiKey: Boolean,
     keyActionNotice: String?,
@@ -897,6 +983,7 @@ private fun GeminiApiKeysSection(
         OutlinedTextField(
             value = newApiKeyInput,
             onValueChange = onNewApiKeyInputChange,
+            enabled = enabled,
             label = { Text("Thêm Gemini API Key") },
             placeholder = { Text("Dán 1 hoặc nhiều key (mỗi dòng 1 key)") },
             maxLines = 2,
@@ -906,7 +993,7 @@ private fun GeminiApiKeysSection(
                 PasswordVisualTransformation()
             },
             trailingIcon = {
-                TextButton(onClick = onToggleShowNewApiKey) {
+                TextButton(enabled = enabled, onClick = onToggleShowNewApiKey) {
                     Text(if (showNewApiKey) "Ẩn" else "Hiện")
                 }
             },
@@ -914,7 +1001,7 @@ private fun GeminiApiKeysSection(
         )
         Spacer(modifier = Modifier.width(8.dp))
         OutlinedButton(
-            enabled = newApiKeyInput.isNotBlank(),
+            enabled = enabled && newApiKeyInput.isNotBlank(),
             onClick = onAddApiKey
         ) {
             Text("Thêm")
@@ -966,6 +1053,7 @@ private fun GeminiApiKeysSection(
                     index = index,
                     maskedKey = SettingsRepository.maskApiKey(key),
                     isPrimary = index == 0,
+                    enabled = enabled,
                     usedToday = settings.callsTodayForKey(key),
                     report = quotaReportsByFingerprint[fp],
                     onSetPrimary = { SettingsRepository.setPrimaryGeminiApiKey(key) },
@@ -983,7 +1071,7 @@ private fun GeminiApiKeysSection(
         verticalAlignment = Alignment.CenterVertically
     ) {
         Button(
-            enabled = !isCheckingQuota && apiKeys.isNotEmpty(),
+            enabled = enabled && !isCheckingQuota && apiKeys.isNotEmpty(),
             onClick = onCheckQuota,
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
             modifier = Modifier.weight(1f)

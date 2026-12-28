@@ -28,6 +28,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -50,16 +51,26 @@ internal fun TranslateTab(
     settings: SubtitleSettings,
     availableVoskModels: Set<String>,
     isServiceRunning: Boolean,
+    isTouchLocked: Boolean = false,
+    isStartingTranslation: Boolean = false,
+    activeServiceMode: TranslationMode = settings.translationMode,
     isLocalModelReady: Boolean,
     localModelLabel: String,
     missingPermissions: List<AppPermissionType>,
     onStartTranslation: (TranslationMode) -> Unit,
     onStopTranslation: () -> Unit,
+    onUnlockTouch: () -> Unit = {},
     onNavigateToTab: (AppTab) -> Unit
 ) {
     var langMenuExpanded by remember { mutableStateOf(false) }
     val selectedLanguage = settings.sourceLanguage
     val currentMode = settings.translationMode
+    val canEditCoreConfig = !isServiceRunning && !isStartingTranslation
+    val effectiveLangMenuExpanded = langMenuExpanded && canEditCoreConfig
+
+    LaunchedEffect(canEditCoreConfig) {
+        if (!canEditCoreConfig) langMenuExpanded = false
+    }
 
     Column(
         modifier = Modifier
@@ -109,27 +120,30 @@ internal fun TranslateTab(
                     }
                 } else {
                     ExposedDropdownMenuBox(
-                        expanded = langMenuExpanded,
-                        onExpandedChange = { langMenuExpanded = !langMenuExpanded },
+                        expanded = effectiveLangMenuExpanded,
+                        onExpandedChange = {
+                            if (canEditCoreConfig) langMenuExpanded = !langMenuExpanded
+                        },
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         OutlinedTextField(
                             value = "${selectedLanguage.displayName} → Tiếng Việt",
                             onValueChange = {},
                             readOnly = true,
+                            enabled = canEditCoreConfig,
                             label = { Text("Ngôn ngữ nguồn (Audio / OCR / Live Caption)") },
                             trailingIcon = {
-                                ExposedDropdownMenuDefaults.TrailingIcon(expanded = langMenuExpanded)
+                                ExposedDropdownMenuDefaults.TrailingIcon(expanded = effectiveLangMenuExpanded)
                             },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .menuAnchor(
                                     type = ExposedDropdownMenuAnchorType.PrimaryNotEditable,
-                                    enabled = true
+                                    enabled = canEditCoreConfig
                                 )
                         )
                         ExposedDropdownMenu(
-                            expanded = langMenuExpanded,
+                            expanded = effectiveLangMenuExpanded,
                             onDismissRequest = { langMenuExpanded = false }
                         ) {
                             SourceLanguage.entries.forEach { lang ->
@@ -138,7 +152,9 @@ internal fun TranslateTab(
                                 DropdownMenuItem(
                                     text = { Text("${lang.displayName}$suffix") },
                                     onClick = {
-                                        SettingsRepository.update { it.copy(sourceLanguageCode = lang.code) }
+                                        if (canEditCoreConfig) {
+                                            SettingsRepository.update { it.copy(sourceLanguageCode = lang.code) }
+                                        }
                                         langMenuExpanded = false
                                     }
                                 )
@@ -168,6 +184,7 @@ internal fun TranslateTab(
                         ModeChoiceButton(
                             label = TranslationMode.AUDIO.displayName,
                             selected = currentMode == TranslationMode.AUDIO,
+                            enabled = canEditCoreConfig,
                             modifier = Modifier
                                 .weight(1f)
                                 .heightIn(min = 44.dp)
@@ -177,6 +194,7 @@ internal fun TranslateTab(
                         ModeChoiceButton(
                             label = TranslationMode.OCR.displayName,
                             selected = currentMode == TranslationMode.OCR,
+                            enabled = canEditCoreConfig,
                             modifier = Modifier
                                 .weight(1f)
                                 .heightIn(min = 44.dp)
@@ -191,6 +209,7 @@ internal fun TranslateTab(
                         ModeChoiceButton(
                             label = TranslationMode.LIVE_CAPTION.displayName,
                             selected = currentMode == TranslationMode.LIVE_CAPTION,
+                            enabled = canEditCoreConfig,
                             modifier = Modifier
                                 .weight(1f)
                                 .heightIn(min = 44.dp)
@@ -200,6 +219,7 @@ internal fun TranslateTab(
                         ModeChoiceButton(
                             label = TranslationMode.LIVE_TRANSLATE.displayName,
                             selected = currentMode == TranslationMode.LIVE_TRANSLATE,
+                            enabled = canEditCoreConfig,
                             modifier = Modifier
                                 .weight(1f)
                                 .heightIn(min = 44.dp)
@@ -209,9 +229,20 @@ internal fun TranslateTab(
                     }
                 }
 
+                if (isServiceRunning) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "Đang dịch (${activeServiceMode.displayName}) · Dừng dịch để đổi ngôn ngữ, chế độ hoặc cấu hình AI.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFF6D4C41),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
                 Spacer(modifier = Modifier.height(14.dp))
 
                 Button(
+                    enabled = isServiceRunning || !isStartingTranslation,
                     onClick = {
                         if (isServiceRunning) onStopTranslation() else onStartTranslation(currentMode)
                     },
@@ -223,9 +254,55 @@ internal fun TranslateTab(
                         .height(48.dp)
                 ) {
                     Text(
-                        text = if (isServiceRunning) "Dừng dịch" else "Bật dịch (${currentMode.displayName})",
+                        text = when {
+                            isServiceRunning -> "Dừng dịch"
+                            isStartingTranslation -> "Đang chuẩn bị..."
+                            else -> "Bật dịch (${currentMode.displayName})"
+                        },
                         fontWeight = FontWeight.SemiBold
                     )
+                }
+            }
+        }
+
+        if (isServiceRunning && isTouchLocked) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = Color(0xFFFFF3E0),
+                border = BorderStroke(1.dp, Color(0xFFFFB74D)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp)
+                    ) {
+                        Text(
+                            text = "Đang khóa xuyên chạm phụ đề",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = Color(0xFFE65100),
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Khung phụ đề đang cho chạm xuyên qua. Bấm Mở khóa để kéo hoặc chỉnh lại khung.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFF6D4C41)
+                        )
+                    }
+                    TextButton(onClick = onUnlockTouch) {
+                        Text(
+                            text = "Mở khóa",
+                            color = Color(0xFFE65100),
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                 }
             }
         }
@@ -337,7 +414,11 @@ internal fun TranslateTab(
                         } else {
                             append("\nAI: ")
                             if (!settings.aiRefineEnabled) {
-                                append("Đang tắt")
+                                if (settings.aiProviderMode == AiProviderMode.LOCAL_ONLY) {
+                                    append("Đang tắt (Offline · chỉ ML Kit)")
+                                } else {
+                                    append("Đang tắt")
+                                }
                             } else {
                                 when (settings.aiProviderMode) {
                                     AiProviderMode.GEMINI_ONLY -> {

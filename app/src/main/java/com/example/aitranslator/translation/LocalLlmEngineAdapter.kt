@@ -165,6 +165,9 @@ class LiteRtLmEngineAdapter(context: Context) : LocalLlmEngineAdapter {
     @Volatile
     private var cachedEstimatedTokens: Int = 0
 
+    @Volatile
+    private var pendingResetConversation: Boolean = false
+
     override fun isDeviceSupported(): Boolean = Process.is64Bit()
 
     override fun canReuseConversation(
@@ -172,7 +175,7 @@ class LiteRtLmEngineAdapter(context: Context) : LocalLlmEngineAdapter {
         estimatedNextTurnTokens: Int
     ): Boolean {
         val conv = cachedConversation ?: return false
-        if (closed.get() || !conv.isAlive) return false
+        if (closed.get() || pendingResetConversation || !conv.isAlive) return false
         if (cachedSystemInstruction != systemInstruction) return false
         if (cachedTurnCount >= MAX_CACHED_TURNS) return false
         return hasKvCacheBudget(
@@ -184,9 +187,11 @@ class LiteRtLmEngineAdapter(context: Context) : LocalLlmEngineAdapter {
 
     override fun resetConversationCache() {
         if (closed.get()) return
+        pendingResetConversation = true
         try {
             executor.execute {
                 if (!inFlightGeneration.get()) {
+                    pendingResetConversation = false
                     closeCachedConversationOnOwnerThread()
                 }
             }
@@ -293,7 +298,8 @@ class LiteRtLmEngineAdapter(context: Context) : LocalLlmEngineAdapter {
 
                 val estimatedTurnTokens = estimateTurnTokens(userPrompt, maxOutputTokens)
                 val existingCached = cachedConversation
-                val reusingCached = reuseExistingConversation &&
+                val reusingCached = !pendingResetConversation &&
+                    reuseExistingConversation &&
                     existingCached != null &&
                     existingCached.isAlive &&
                     cachedSystemInstruction == systemInstruction &&
@@ -314,9 +320,8 @@ class LiteRtLmEngineAdapter(context: Context) : LocalLlmEngineAdapter {
                 val conversation = if (reusingCached) {
                     existingCached
                 } else {
-                    if (keepConversationAlive) {
-                        closeCachedConversationOnOwnerThread()
-                    }
+                    // Luôn đóng conversation cũ trước khi tạo conversation mới (kể cả khi keepConversationAlive = false)
+                    closeCachedConversationOnOwnerThread()
                     val config = ConversationConfig(
                         systemInstruction = Contents.of(systemInstruction),
                         samplerConfig = SamplerConfig(
@@ -333,6 +338,7 @@ class LiteRtLmEngineAdapter(context: Context) : LocalLlmEngineAdapter {
                     activeEngine.createConversation(config)
                 }
 
+                pendingResetConversation = false
                 inFlightGeneration.set(true)
                 synchronized(conversationLock) {
                     activeConversation = conversation
@@ -356,8 +362,11 @@ class LiteRtLmEngineAdapter(context: Context) : LocalLlmEngineAdapter {
                     throw e
                 } finally {
                     withContext(NonCancellable) {
+                        val resetRequestedDuringGen = pendingResetConversation
+                        pendingResetConversation = false
                         val canKeepWarm = succeeded &&
                             keepConversationAlive &&
+                            !resetRequestedDuringGen &&
                             !closed.get() &&
                             conversation.isAlive
                         if (canKeepWarm) {

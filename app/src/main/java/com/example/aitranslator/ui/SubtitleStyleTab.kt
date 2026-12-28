@@ -30,28 +30,36 @@ import com.example.aitranslator.settings.LiveCaptionDisplayStyle
 import com.example.aitranslator.settings.SettingsRepository
 import com.example.aitranslator.settings.SubtitleDisplayMode
 import com.example.aitranslator.settings.SubtitleSettings
+import com.example.aitranslator.settings.TranslationMode
 import com.example.aitranslator.translation.FormattedSubtitleSpan
 import com.example.aitranslator.translation.SubtitleDisplaySegment
 import com.example.aitranslator.translation.TranslationPipeline
 
 internal fun isAiAvailableForDisplayMode(
     settings: SubtitleSettings,
-    hasReadyLocalModel: Boolean
+    hasReadyLocalModel: Boolean,
+    is64Bit: Boolean = true
 ): Boolean {
-    if (!settings.aiRefineEnabled) return false
     val hasGemini = settings.effectiveGeminiApiKeys.isNotEmpty()
+    if (settings.translationMode == TranslationMode.LIVE_TRANSLATE) {
+        return hasGemini
+    }
+    if (!settings.aiRefineEnabled) return false
+    val localReady = hasReadyLocalModel && is64Bit
     return when (settings.aiProviderMode) {
         AiProviderMode.GEMINI_ONLY -> hasGemini
         AiProviderMode.GOOGLE_HTTP -> false
-        AiProviderMode.LOCAL_ONLY -> hasReadyLocalModel
-        AiProviderMode.AUTO -> hasGemini || hasReadyLocalModel
+        AiProviderMode.LOCAL_ONLY -> localReady
+        AiProviderMode.AUTO -> hasGemini || localReady
     }
 }
 
 @Composable
 internal fun SubtitleStyleTab(
     settings: SubtitleSettings,
-    hasReadyLocalModel: Boolean = false
+    isServiceRunning: Boolean = false,
+    hasReadyLocalModel: Boolean = false,
+    is64Bit: Boolean = true
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
         // Ghim cố định khung Xem trước ở trên cùng để thấy ngay thay đổi khi chỉnh bên dưới
@@ -93,11 +101,21 @@ internal fun SubtitleStyleTab(
                     ModeChoiceButton(
                         label = mode.displayName,
                         selected = settings.subtitleDisplayMode == mode,
+                        enabled = !isServiceRunning,
                         modifier = Modifier.weight(1f)
                     ) {
                         SettingsRepository.update { it.copy(subtitleDisplayModeCode = mode.code) }
                     }
                 }
+            }
+            if (isServiceRunning) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Dừng dịch để đổi giữa Hybrid và 100% AI (các mục hiển thị bên dưới vẫn chỉnh trực tiếp được).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color(0xFF6D4C41),
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
             Spacer(modifier = Modifier.height(4.dp))
             Text(
@@ -112,7 +130,7 @@ internal fun SubtitleStyleTab(
             )
             if (
                 settings.subtitleDisplayMode == SubtitleDisplayMode.AI_ONLY &&
-                !isAiAvailableForDisplayMode(settings, hasReadyLocalModel)
+                !isAiAvailableForDisplayMode(settings, hasReadyLocalModel, is64Bit)
             ) {
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(

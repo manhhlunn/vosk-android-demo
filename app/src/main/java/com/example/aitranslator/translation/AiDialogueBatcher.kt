@@ -3,8 +3,10 @@ package com.example.aitranslator.translation
 import com.example.aitranslator.settings.SettingsRepository
 import com.example.aitranslator.settings.SourceLanguage
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -73,6 +75,11 @@ class AiDialogueBatcher(
             "well", "right", "sure", "wow", "whoa", "what", "really"
         )
 
+        /**
+         * Chuẩn hóa khóa cache bằng cách bỏ dấu câu kết thúc (`.`, `?`, `!`, ...) để câu ASR
+         * tiến hóa dần ("Really" -> "Really?" -> "Really.") khớp cùng một mục trong Live Caption
+         * và không kích hoạt dịch lặp; dấu câu cuối được đồng bộ riêng ở tầng hiển thị.
+         */
         fun normalizeCacheKey(text: String): String {
             val cleaned = text.trim()
                 .replace(WHITESPACE_REGEX, " ")
@@ -170,11 +177,14 @@ class AiDialogueBatcher(
     )
 
     private val queueMutex = Mutex()
+    private val jobLock = Any()
     private val dialogueHistory = mutableListOf<HistoryEntry>()
     private val pendingBatch = linkedMapOf<String, PendingItem>()
     private val inFlightKeys = mutableSetOf<String>()
+    private val inFlightStreamedTranslations = mutableMapOf<String, RefinedItem>()
 
     private var timerJob: Job? = null
+    private var flushJob: Job? = null
     private var isFlushing = false
     private var scheduledFastWait = false
     private var activeDraftEquivalentWords = 0
@@ -208,7 +218,11 @@ class AiDialogueBatcher(
         if (cleanSource.isEmpty()) return
 
         val evictedItems = mutableListOf<Pair<String, String>>()
+        var replayStreamedItem: RefinedItem? = null
+        var settleWithoutAi = false
+        var genSnapshot = 0L
         queueMutex.withLock {
+            genSnapshot = generation.get()
             val idx = dialogueHistory.indexOfFirst { it.key == key }
             if (idx >= 0) {
                 val existingEntry = dialogueHistory[idx]
@@ -237,12 +251,19 @@ class AiDialogueBatcher(
                 if (dialogueHistory.size > maxHistory) dialogueHistory.removeAt(0)
             }
 
-            if (!isRefineEnabledProvider()) return
+            if (!isRefineEnabledProvider()) {
+                if (!alreadyRefined) settleWithoutAi = true
+                return@withLock
+            }
             if (!needsAiContextRefinement(cleanSource, key, alreadyRefined, sourceLanguage)) {
-                return
+                return@withLock
             }
             if (key in inFlightKeys) {
-                return
+                val alreadyStreamed = inFlightStreamedTranslations[key]
+                if (alreadyStreamed != null) {
+                    replayStreamedItem = alreadyStreamed.copy(sourceText = cleanSource)
+                }
+                return@withLock
             }
 
             val existing = pendingBatch[key]
@@ -259,6 +280,19 @@ class AiDialogueBatcher(
             }
 
             scheduleLocked(forceImmediate = immediateFlush)
+        }
+        val replay = replayStreamedItem
+        if (replay != null) {
+            if (isActive() && genSnapshot == generation.get()) {
+                onBatchRefined(listOf(replay), 0L)
+            }
+            return
+        }
+        if (settleWithoutAi) {
+            if (isActive() && genSnapshot == generation.get()) {
+                onItemsSettledWithoutAi?.invoke(setOf(key))
+            }
+            return
         }
         if (evictedItems.isNotEmpty() && isActive()) {
             scope.launch {
@@ -303,24 +337,65 @@ class AiDialogueBatcher(
         )
         val wantsFastUpgrade = shouldFlushSoon && !scheduledFastWait && cooldownMs == 0L
 
-        if (timerJob?.isActive != true || wantsFastUpgrade) {
-            timerJob?.cancel()
+        val needsLaunch = synchronized(jobLock) {
+            timerJob?.isActive != true || wantsFastUpgrade
+        }
+        if (needsLaunch) {
             scheduledFastWait = shouldFlushSoon && cooldownMs == 0L
-            timerJob = scope.launch {
+            val newTimer = scope.launch(start = CoroutineStart.LAZY) {
                 if (waitMs > 0L) delay(waitMs)
-                flush()
+                val nextFlushJob: Job? = queueMutex.withLock {
+                    val isCurrentTimer = synchronized(jobLock) {
+                        if (timerJob === coroutineContext[Job]) {
+                            timerJob = null
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    val flushAlreadyScheduled = synchronized(jobLock) {
+                        flushJob?.isCompleted == false
+                    }
+                    if (!isCurrentTimer || isFlushing || flushAlreadyScheduled || pendingBatch.isEmpty() || !isActive()) {
+                        null
+                    } else {
+                        val candidateFlush = scope.launch(start = CoroutineStart.LAZY) {
+                            flush()
+                        }
+                        synchronized(jobLock) {
+                            flushJob = candidateFlush
+                        }
+                        candidateFlush
+                    }
+                }
+                nextFlushJob?.start()
             }
+            val oldTimer = synchronized(jobLock) {
+                val prev = timerJob
+                timerJob = newTimer
+                prev
+            }
+            oldTimer?.cancel()
+            newTimer.start()
         }
     }
 
     private suspend fun flush() {
+        val selfFlushJob = currentCoroutineContext()[Job]
         val batchSnapshot: List<Pair<String, PendingItem>>
         val batchKeySet: Set<String>
         val contextSnapshot: List<AiContextPair>
         val batchGeneration: Long
 
         queueMutex.withLock {
-            if (isFlushing || pendingBatch.isEmpty() || !isActive()) return
+            if (isFlushing || pendingBatch.isEmpty() || !isActive()) {
+                synchronized(jobLock) {
+                    if (flushJob === selfFlushJob) {
+                        flushJob = null
+                    }
+                }
+                return
+            }
             isFlushing = true
             scheduledFastWait = false
             batchGeneration = generation.get()
@@ -332,6 +407,7 @@ class AiDialogueBatcher(
             batchKeySet = batchSnapshot.map { it.first }.toSet()
             batchSnapshot.forEach { pendingBatch.remove(it.first) }
             inFlightKeys.addAll(batchKeySet)
+            inFlightStreamedTranslations.keys.removeAll(batchKeySet)
             contextSnapshot = selectMeaningfulContext(
                 history = dialogueHistory.map { it.pair },
                 excludedKeys = batchKeySet,
@@ -352,6 +428,7 @@ class AiDialogueBatcher(
                 streamingFn(contextSnapshot, targets) { id, aiVi, engineTag ->
                     val pair = batchSnapshot.getOrNull(id) ?: return@streamingFn
                     val (key, item) = pair
+                    val refinedItem = RefinedItem(key, item.sourceText, aiVi, engineTag)
                     var shouldEmit = false
                     queueMutex.withLock {
                         if (batchGeneration == generation.get() && streamedIds.add(id)) {
@@ -363,12 +440,13 @@ class AiDialogueBatcher(
                                     isAiRefined = true
                                 )
                             }
+                            inFlightStreamedTranslations[key] = refinedItem
                             shouldEmit = true
                         }
                     }
                     if (shouldEmit) {
                         val partialDuration = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
-                        onBatchRefined(listOf(RefinedItem(key, item.sourceText, aiVi, engineTag)), partialDuration)
+                        onBatchRefined(listOf(refinedItem), partialDuration)
                     }
                 }
             } else {
@@ -435,10 +513,13 @@ class AiDialogueBatcher(
                                         isAiRefined = true
                                     )
                                 }
-                                refinedItems.add(RefinedItem(key, item.sourceText, aiVi, result.engineTag))
+                                val refinedItem = RefinedItem(key, item.sourceText, aiVi, result.engineTag)
+                                inFlightStreamedTranslations[key] = refinedItem
+                                refinedItems.add(refinedItem)
                             }
                             batchSnapshot.forEachIndexed { idx, (key, item) ->
                                 if (idx !in returnedIds) {
+                                    inFlightKeys.remove(key)
                                     fallbackItems.add(key to item.sourceText)
                                 }
                             }
@@ -447,6 +528,7 @@ class AiDialogueBatcher(
                             for ((idx, entry) in batchSnapshot.withIndex()) {
                                 if (idx in streamedIds) continue
                                 val (key, item) = entry
+                                inFlightKeys.remove(key)
                                 if (item.retryCount < maxRetries && !pendingBatch.containsKey(key)) {
                                     pendingBatch[key] = item.copy(retryCount = item.retryCount + 1)
                                 } else {
@@ -465,6 +547,7 @@ class AiDialogueBatcher(
                             for ((idx, entry) in batchSnapshot.withIndex()) {
                                 if (idx in streamedIds) continue
                                 val (key, item) = entry
+                                inFlightKeys.remove(key)
                                 if (!longCooldown && item.retryCount < maxRetries && !pendingBatch.containsKey(key)) {
                                     pendingBatch[key] = item.copy(retryCount = item.retryCount + 1)
                                 } else {
@@ -483,6 +566,7 @@ class AiDialogueBatcher(
                             for ((idx, entry) in batchSnapshot.withIndex()) {
                                 if (idx in streamedIds) continue
                                 val (key, item) = entry
+                                inFlightKeys.remove(key)
                                 fallbackItems.add(key to item.sourceText)
                             }
                         }
@@ -509,9 +593,14 @@ class AiDialogueBatcher(
                 queueMutex.withLock {
                     if (batchGeneration == generation.get()) {
                         inFlightKeys.removeAll(batchKeySet)
+                        inFlightStreamedTranslations.keys.removeAll(batchKeySet)
                     }
                     isFlushing = false
-                    timerJob = null
+                    synchronized(jobLock) {
+                        if (flushJob === selfFlushJob) {
+                            flushJob = null
+                        }
+                    }
                     if (pendingBatch.isNotEmpty() && isActive()) {
                         scheduleLocked()
                     }
@@ -537,26 +626,49 @@ class AiDialogueBatcher(
         }
     }
 
+    /**
+     * Chỉ hủy bộ đếm chờ gom lô đang đợi, tuyệt đối không hủy request AI đang in-flight.
+     */
     fun cancelTimer() {
-        timerJob?.cancel()
-        timerJob = null
+        val toCancel = synchronized(jobLock) {
+            val prev = timerJob
+            timerJob = null
+            prev
+        }
+        toCancel?.cancel()
     }
 
     fun invalidateGeneration() {
         generation.incrementAndGet()
-        cancelTimer()
+        val (t, f) = synchronized(jobLock) {
+            val prevT = timerJob
+            val prevF = flushJob
+            timerJob = null
+            flushJob = null
+            prevT to prevF
+        }
+        t?.cancel()
+        f?.cancel()
     }
 
     suspend fun clear() {
-        queueMutex.withLock {
+        val (t, f) = queueMutex.withLock {
             generation.incrementAndGet()
-            timerJob?.cancel()
-            timerJob = null
             scheduledFastWait = false
             activeDraftEquivalentWords = 0
             dialogueHistory.clear()
             pendingBatch.clear()
             inFlightKeys.clear()
+            inFlightStreamedTranslations.clear()
+            synchronized(jobLock) {
+                val prevT = timerJob
+                val prevF = flushJob
+                timerJob = null
+                flushJob = null
+                prevT to prevF
+            }
         }
+        t?.cancel()
+        f?.cancel()
     }
 }

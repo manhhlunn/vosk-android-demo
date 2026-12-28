@@ -30,10 +30,10 @@ class LiveCaptionAccessibilityService : AccessibilityService() {
         // Loại bỏ mọi thẻ hiệu ứng âm thanh trong ngoặc (...) hoặc [...] của Live Caption (nhưng giữ nguyên lời thoại đi kèm)
         private val BRACKETED_SOUND_CUE_REGEX = Regex("\\s*[(\\[]\\s*[^()\\[\\]]{1,45}\\s*[)\\]]\\s*")
         private val WHITESPACE_REGEX = Regex("\\s+")
-        private val SENTENCE_SPLIT_REGEX = Regex("(?<=[.!?…\\n])\\s+|(?<=[。！？])\\s*|\\n+|\\s+(?=-\\s+)")
+        private val SENTENCE_SPLIT_REGEX = Regex("(?<=[.!?…\\n])\\s+|(?<=[。！？])\\s*|\\n+|\\s+(?=[-–—]\\s+)")
         // Bảo vệ các danh xưng/từ viết tắt phổ biến trong phim để không cắt gãy câu
         private val ABBREVIATION_REGEX = Regex(
-            "\\b(Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|Mt|vs|No|Capt|Lt|Sgt|Gen|Col|Rev)\\.",
+            "\\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|Mt|vs|No|Capt|Lt|Sgt|Gen|Col|Rev|etc)\\.|\\b(?:U\\.S|a\\.m|p\\.m|e\\.g|i\\.e)\\.",
             RegexOption.IGNORE_CASE
         )
         private val SYSTEM_CONTROLS = setOf(
@@ -104,27 +104,39 @@ class LiveCaptionAccessibilityService : AccessibilityService() {
         }
 
         internal fun cleanCollectedLines(collectedLines: List<String>): String {
-            return collectedLines
-                .asSequence()
-                .flatMap { it.split("\n") }
-                .map { raw ->
-                    raw.trim()
-                        .replace(BRACKETED_SOUND_CUE_REGEX, " ")
-                        .replace(WHITESPACE_REGEX, " ")
-                        .trim()
+            val cleanedLines = mutableListOf<String>()
+            var lastNodeLines: List<String>? = null
+
+            for (rawNode in collectedLines) {
+                val nodeLines = rawNode.split("\n")
+                    .map { raw ->
+                        raw.trim()
+                            .replace(BRACKETED_SOUND_CUE_REGEX, " ")
+                            .replace(WHITESPACE_REGEX, " ")
+                            .trim()
+                    }
+                    .filter { line ->
+                        line.isNotEmpty() &&
+                            !isIncompleteSoundCue(line) &&
+                            !isSystemControl(line) &&
+                            !line.contains("Tải Tiếng", ignoreCase = true)
+                    }
+                if (nodeLines.isEmpty()) continue
+                if (nodeLines == lastNodeLines) continue
+                lastNodeLines = nodeLines
+
+                for (line in nodeLines) {
+                    if (cleanedLines.isEmpty() || cleanedLines.last() != line) {
+                        cleanedLines.add(line)
+                    }
                 }
-                .filter { line ->
-                    line.isNotEmpty() &&
-                        !isIncompleteSoundCue(line) &&
-                        !isSystemControl(line) &&
-                        !line.contains("Tải Tiếng", ignoreCase = true)
-                }
-                .distinct()
-                .joinToString(" ")
+            }
+
+            return cleanedLines.joinToString(" ")
         }
 
         /**
-         * Tách câu thông minh (bảo vệ danh xưng viết tắt như Mr./Dr./Capt.) và giữ lại tối đa [maxSentences] câu mới nhất.
+         * Tách câu thông minh (bảo vệ danh xưng viết tắt như Mr./Dr./Capt./U.S.) và giữ lại tối đa [maxSentences] câu mới nhất.
          */
         internal fun extractSmartChunk(
             fullText: String,
@@ -134,7 +146,7 @@ class LiveCaptionAccessibilityService : AccessibilityService() {
             if (fullText.isBlank()) return ""
 
             val protected = ABBREVIATION_REGEX.replace(fullText) { m ->
-                "${m.groupValues[1]}$DOT_PLACEHOLDER"
+                m.value.replace(".", DOT_PLACEHOLDER)
             }
 
             val sentences = protected.split(SENTENCE_SPLIT_REGEX)
@@ -171,14 +183,34 @@ class LiveCaptionAccessibilityService : AccessibilityService() {
     private var isCurrentlyVisible = false
     private var lastDiagLogTime = 0L
     private var hideScheduled = false
+    private var scheduledHideDelayMs = Long.MAX_VALUE
 
     private val pendingHideRunnable = Runnable {
         hideScheduled = false
+        scheduledHideDelayMs = Long.MAX_VALUE
         if (isCurrentlyVisible) {
             isCurrentlyVisible = false
             lastCaptionText = ""
             LiveCaptionLogger.logInterceptWindowClosed()
             LiveCaptionBridge.emitCaption("", Rect(), isVisible = false)
+        }
+    }
+
+    private fun scheduleHide(delayMs: Long) {
+        if (!isCurrentlyVisible) return
+        if (!hideScheduled || delayMs < scheduledHideDelayMs) {
+            mainHandler.removeCallbacks(pendingHideRunnable)
+            hideScheduled = true
+            scheduledHideDelayMs = delayMs
+            mainHandler.postDelayed(pendingHideRunnable, delayMs)
+        }
+    }
+
+    private fun cancelScheduledHide() {
+        if (hideScheduled) {
+            mainHandler.removeCallbacks(pendingHideRunnable)
+            hideScheduled = false
+            scheduledHideDelayMs = Long.MAX_VALUE
         }
     }
 
@@ -212,8 +244,7 @@ class LiveCaptionAccessibilityService : AccessibilityService() {
 
     private fun resetInternalStateAsync() {
         mainHandler.post {
-            mainHandler.removeCallbacks(pendingHideRunnable)
-            hideScheduled = false
+            cancelScheduledHide()
             isCurrentlyVisible = false
             lastCaptionText = ""
             lastBounds.setEmpty()
@@ -276,13 +307,13 @@ class LiveCaptionAccessibilityService : AccessibilityService() {
 
             if (!foundGoogleAsWindow && collectedLines.isEmpty() && event?.packageName == PACKAGE_GOOGLE_AS) {
                 foundGoogleAsWindow = true
-                var curr: AccessibilityNodeInfo? = event.source
-                while (curr?.parent != null) {
-                    curr = try { curr.parent } catch (_: Exception) { null }
+                var curr: AccessibilityNodeInfo? = try { event.source } catch (_: Exception) { null }
+                while (curr != null) {
+                    val nextParent = try { curr.parent } catch (_: Exception) { null } ?: break
+                    curr = nextParent
                 }
-                val fallbackRoot = curr ?: event.source
-                if (fallbackRoot != null) {
-                    traverseCaptionWindow(fallbackRoot, collectedLines, allBoundsCandidates)
+                if (curr != null) {
+                    traverseCaptionWindow(curr, collectedLines, allBoundsCandidates)
                 }
             }
 
@@ -292,11 +323,8 @@ class LiveCaptionAccessibilityService : AccessibilityService() {
             }
 
             if (collectedLines.isEmpty()) {
-                if (isCurrentlyVisible && !hideScheduled) {
-                    val delayMs = if (foundGoogleAsWindow) HIDE_DEBOUNCE_EMPTY_TEXT_MS else HIDE_DEBOUNCE_WINDOW_GONE_MS
-                    hideScheduled = true
-                    mainHandler.postDelayed(pendingHideRunnable, delayMs)
-                }
+                val delayMs = if (foundGoogleAsWindow) HIDE_DEBOUNCE_EMPTY_TEXT_MS else HIDE_DEBOUNCE_WINDOW_GONE_MS
+                scheduleHide(delayMs)
                 if (BuildConfig.DEBUG && event != null) {
                     val now = System.currentTimeMillis()
                     if (now - lastDiagLogTime > 3000L) {
@@ -321,10 +349,7 @@ class LiveCaptionAccessibilityService : AccessibilityService() {
             val latestCleanText = extractSmartChunk(fullText = fullRawText, maxSentences = 12, maxChars = 900)
 
             if (latestCleanText.isNotEmpty()) {
-                if (hideScheduled) {
-                    mainHandler.removeCallbacks(pendingHideRunnable)
-                    hideScheduled = false
-                }
+                cancelScheduledHide()
 
                 val boundsChanged = detectedBounds != lastBounds
                 val textChanged = latestCleanText != lastCaptionText
@@ -355,9 +380,8 @@ class LiveCaptionAccessibilityService : AccessibilityService() {
                         isVisible = true
                     )
                 }
-            } else if (isCurrentlyVisible && !hideScheduled) {
-                hideScheduled = true
-                mainHandler.postDelayed(pendingHideRunnable, HIDE_DEBOUNCE_EMPTY_TEXT_MS)
+            } else {
+                scheduleHide(HIDE_DEBOUNCE_EMPTY_TEXT_MS)
             }
         } catch (e: Throwable) {
             Log.e(TAG, "Lỗi onAccessibilityEvent: ${e.message}", e)
@@ -416,16 +440,14 @@ class LiveCaptionAccessibilityService : AccessibilityService() {
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
-        mainHandler.removeCallbacks(pendingHideRunnable)
-        hideScheduled = false
+        cancelScheduledHide()
         instanceRef = null
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        mainHandler.removeCallbacks(pendingHideRunnable)
-        hideScheduled = false
+        cancelScheduledHide()
         instanceRef = null
         if (BuildConfig.DEBUG) {
             Log.i(TAG, "Dịch vụ đã hủy")

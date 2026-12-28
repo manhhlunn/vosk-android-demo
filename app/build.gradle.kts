@@ -9,7 +9,11 @@ val localProps = Properties().apply {
     val file = rootProject.file("local.properties")
     if (file.exists()) file.inputStream().use { load(it) }
 }
-val defaultGeminiKey = localProps.getProperty("gemini.api.key", "").replace("\"", "\\\"")
+val defaultGeminiKey = localProps.getProperty("gemini.api.key", "")
+    .replace("\\", "\\\\")
+    .replace("\"", "\\\"")
+    .replace("\r", "\\r")
+    .replace("\n", "\\n")
 val requestedTasks = gradle.startParameter.taskNames
 val isReleaseApkSplitEnabled =
     providers.gradleProperty("enableAbiSplits").orNull?.toBoolean()

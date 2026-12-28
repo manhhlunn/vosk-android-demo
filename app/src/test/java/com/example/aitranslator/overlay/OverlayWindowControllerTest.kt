@@ -227,7 +227,7 @@ class OverlayWindowControllerTest {
             screenWidth = 1080,
             screenHeight = 2400
         )
-        assertEquals(200 to 200, shrunk)
+        assertEquals(OverlayWindowController.OcrResizeResult(x = 200, width = 200, height = 200), shrunk)
 
         val expanded = OverlayWindowController.computeOcrResize(
             x = 700,
@@ -240,7 +240,148 @@ class OverlayWindowControllerTest {
             screenWidth = 1080,
             screenHeight = 2400
         )
-        assertEquals(380 to 400, expanded)
+        assertEquals(OverlayWindowController.OcrResizeResult(x = 700, width = 380, height = 400), expanded)
+    }
+
+    @Test
+    fun `computeOcrResize in RTL adjusts x and width from bottom-left handle while anchoring right edge`() {
+        // Right edge is at x + width = 400 + 300 = 700
+        val expandedLeft = OverlayWindowController.computeOcrResize(
+            x = 400,
+            y = 300,
+            width = 300,
+            height = 250,
+            dx = -150,
+            dy = 50,
+            minSize = 200,
+            screenWidth = 1080,
+            screenHeight = 2400,
+            isRtl = true
+        )
+        assertEquals(OverlayWindowController.OcrResizeResult(x = 250, width = 450, height = 300), expandedLeft)
+
+        // Dragging far left clamps at x = 0 and width = rightEdge (700)
+        val clampedLeftEdge = OverlayWindowController.computeOcrResize(
+            x = 400,
+            y = 300,
+            width = 300,
+            height = 250,
+            dx = -600,
+            dy = 0,
+            minSize = 200,
+            screenWidth = 1080,
+            screenHeight = 2400,
+            isRtl = true
+        )
+        assertEquals(OverlayWindowController.OcrResizeResult(x = 0, width = 700, height = 250), clampedLeftEdge)
+
+        // Dragging right shrinks down to minSize (200) keeping rightEdge = 700 -> x = 500
+        val shrunkRight = OverlayWindowController.computeOcrResize(
+            x = 400,
+            y = 300,
+            width = 300,
+            height = 250,
+            dx = 250,
+            dy = -200,
+            minSize = 200,
+            screenWidth = 1080,
+            screenHeight = 2400,
+            isRtl = true
+        )
+        assertEquals(OverlayWindowController.OcrResizeResult(x = 500, width = 200, height = 200), shrunkRight)
+    }
+
+    @Test
+    fun `clampOverlayLayout clamps pinned explicit width and position on Landscape to Portrait rotation`() {
+        // Pinned Live Caption box was 1800px wide at x=300 in Landscape (2400x1080),
+        // then rotated to Portrait (1080x2400) while container still reports stale 1800px width.
+        val rotated = OverlayWindowController.clampOverlayLayout(
+            x = 300,
+            y = 800,
+            paramsWidth = 1800,
+            gravity = Gravity.TOP or Gravity.START,
+            measuredWidth = 1800,
+            measuredHeight = 220,
+            screenWidth = 1080,
+            screenHeight = 2400
+        )
+        assertEquals(OverlayWindowController.ClampedLayout(x = 0, y = 800, width = 1080), rotated)
+
+        // Smaller explicit width stays intact while x is clamped inside screenWidth - width
+        val shifted = OverlayWindowController.clampOverlayLayout(
+            x = 500,
+            y = 2300,
+            paramsWidth = 800,
+            gravity = Gravity.TOP or Gravity.START,
+            measuredWidth = 800,
+            measuredHeight = 200,
+            screenWidth = 1080,
+            screenHeight = 2400
+        )
+        assertEquals(OverlayWindowController.ClampedLayout(x = 280, y = 2200, width = 800), shifted)
+
+        // WRAP_CONTENT (-2) preserves sentinel paramsWidth and clamps centered x
+        val wrapContent = OverlayWindowController.clampOverlayLayout(
+            x = 400,
+            y = 100,
+            paramsWidth = -2,
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+            measuredWidth = 900,
+            measuredHeight = 200,
+            screenWidth = 1080,
+            screenHeight = 2400
+        )
+        assertEquals(OverlayWindowController.ClampedLayout(x = 90, y = 100, width = -2), wrapContent)
+    }
+
+    @Test
+    fun `computeFullCoverTargetY and estimateSubtitleOverlayHeightPx prevent bottom screen clipping`() {
+        // Caption box near bottom is 160px tall, but translated overlay grew to 420px -> nudge up to 1920
+        val nudgedY = OverlayWindowController.computeFullCoverTargetY(
+            captionTop = 2050,
+            captionHeight = 160,
+            measuredOverlayHeight = 420,
+            screenHeight = 2340
+        )
+        assertEquals(1920, nudgedY)
+
+        // When overlay is not yet measured (0), falls back to captionHeight
+        val unmeasuredY = OverlayWindowController.computeFullCoverTargetY(
+            captionTop = 2050,
+            captionHeight = 160,
+            measuredOverlayHeight = 0,
+            screenHeight = 2340
+        )
+        assertEquals(2050, unmeasuredY)
+
+        // Estimated height scales with line count, text size, and orientation
+        val smallLandscape = OverlayWindowController.estimateSubtitleOverlayHeightPx(
+            maxSubtitleLines = 4,
+            textSizeSp = 18f,
+            scaledDensity = 3f,
+            density = 3f,
+            isLandscape = true
+        )
+        val largePortrait = OverlayWindowController.estimateSubtitleOverlayHeightPx(
+            maxSubtitleLines = 4,
+            textSizeSp = 28f,
+            scaledDensity = 3f,
+            density = 3f,
+            isLandscape = false
+        )
+        assertTrue(largePortrait > smallLandscape)
+
+        // Adjacent placement never returns targetY + overlayHeight > screenHeight
+        val clampedAdjacent = OverlayWindowController.chooseAdjacentPlacement(
+            captionTop = 2500,
+            captionBottom = 2600,
+            overlayHeight = 360,
+            screenHeight = 2340,
+            gapPx = 18,
+            hysteresisPx = 96,
+            currentlyAbove = false
+        )
+        assertTrue(clampedAdjacent.targetY + 360 <= 2340)
     }
 
     @Test

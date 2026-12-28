@@ -18,6 +18,7 @@ import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
@@ -1173,6 +1174,202 @@ class TranslationPipelineAndBatcherTest {
         pipeline.submitInput(TranslationInput.OcrBlank)
         runCurrent()
         assertEquals("", pipeline.subtitle.value.translatedText)
+        pipeline.close()
+    }
+
+    @Test
+    fun `AiDialogueBatcher cancelTimer cancels pending timer without cancelling in-flight flush while invalidateGeneration cancels both`() = runTest {
+        val flushGate = CompletableDeferred<AiRefineResult>()
+        val refined = mutableListOf<String>()
+        var flushCalls = 0
+
+        val batcher = AiDialogueBatcher(
+            scope = backgroundScope,
+            cooldownRemainingMs = { 0L },
+            isActive = { true },
+            resolveCurrentTranslation = { _, _ -> "" },
+            refineBatch = { _, _ ->
+                flushCalls++
+                flushGate.await()
+            },
+            onBatchRefined = { items, _ -> items.forEach { refined.add(it.translated) } },
+            batchConfigProvider = {
+                AiBatchConfig(
+                    minBatchWaitMs = 1_000L,
+                    fastBatchWaitMs = 0L,
+                    batchSize = 4,
+                    contextWindow = 8,
+                    triggerSentences = 2,
+                    triggerWords = 12
+                )
+            },
+            isRefineEnabledProvider = { true }
+        )
+
+        // 1. Timer đang chờ (chưa flush) -> cancelTimer() phải hủy được timer
+        batcher.recordAndMaybeEnqueue("wait1", "Stay here.", "", false, SourceLanguage.ENGLISH)
+        advanceTimeBy(300L)
+        runCurrent()
+        batcher.cancelTimer()
+        advanceTimeBy(2_000L)
+        runCurrent()
+        assertEquals(0, flushCalls)
+
+        // 2. Khi flush đã bắt đầu chạy -> cancelTimer() KHÔNG được hủy request đang in-flight
+        batcher.recordAndMaybeEnqueue("wait2", "Watch out now!", "", false, SourceLanguage.ENGLISH)
+        runCurrent()
+        assertEquals(1, flushCalls)
+
+        batcher.cancelTimer()
+        runCurrent()
+        assertFalse("cancelTimer không được hủy flush đang chạy", flushGate.isCancelled)
+
+        flushGate.complete(
+            AiRefineResult.Success(mapOf(0 to "Ở yên đây.", 1 to "Coi chừng kìa!"))
+        )
+        runCurrent()
+        assertEquals(listOf("Ở yên đây.", "Coi chừng kìa!"), refined)
+
+        // 3. Ngược lại invalidateGeneration() phải hủy cả flush đang chạy
+        val secondGate = CompletableDeferred<AiRefineResult>()
+        var secondCancelled = false
+        val batcher2 = AiDialogueBatcher(
+            scope = backgroundScope,
+            cooldownRemainingMs = { 0L },
+            isActive = { true },
+            resolveCurrentTranslation = { _, _ -> "" },
+            refineBatch = { _, _ ->
+                try {
+                    secondGate.await()
+                } finally {
+                    secondCancelled = true
+                }
+            },
+            onBatchRefined = { _, _ -> },
+            batchConfigProvider = {
+                AiBatchConfig(
+                    minBatchWaitMs = 1_000L,
+                    fastBatchWaitMs = 0L,
+                    batchSize = 4,
+                    contextWindow = 8,
+                    triggerSentences = 1,
+                    triggerWords = 12
+                )
+            },
+            isRefineEnabledProvider = { true }
+        )
+        batcher2.recordAndMaybeEnqueue("g1", "Don't move!", "", false, SourceLanguage.ENGLISH)
+        runCurrent()
+        batcher2.invalidateGeneration()
+        runCurrent()
+        assertTrue(secondCancelled)
+    }
+
+    @Test
+    fun `AiDialogueBatcher replays streamed translation when duplicate sentence arrives while key is still in-flight`() = runTest {
+        val secondLineGate = CompletableDeferred<Unit>()
+        val emitted = mutableListOf<Pair<String, String>>()
+
+        val batcher = AiDialogueBatcher(
+            scope = backgroundScope,
+            cooldownRemainingMs = { 0L },
+            isActive = { true },
+            resolveCurrentTranslation = { _, _ -> "" },
+            refineBatch = { _, _ -> AiRefineResult.Skipped },
+            refineBatchStreaming = { _, _, onPartial ->
+                onPartial(0, "Coi chừng!", "GEMINI_AI")
+                secondLineGate.await()
+                onPartial(1, "Cây cầu sắp sập!", "GEMINI_AI")
+                AiRefineResult.Success(
+                    mapOf(0 to "Coi chừng!", 1 to "Cây cầu sắp sập!"),
+                    engineTag = "GEMINI_AI"
+                )
+            },
+            onBatchRefined = { items, _ ->
+                items.forEach { emitted.add(it.key to it.translated) }
+            },
+            batchConfigProvider = {
+                AiBatchConfig(
+                    minBatchWaitMs = 1_000L,
+                    fastBatchWaitMs = 0L,
+                    batchSize = 4,
+                    contextWindow = 8,
+                    triggerSentences = 2,
+                    triggerWords = 12
+                )
+            },
+            isRefineEnabledProvider = { true }
+        )
+
+        batcher.recordAndMaybeEnqueue("watch out", "Watch out!", "", false, SourceLanguage.ENGLISH)
+        batcher.recordAndMaybeEnqueue("the bridge is falling", "The bridge is falling!", "", false, SourceLanguage.ENGLISH)
+        runCurrent()
+        assertEquals(listOf("watch out" to "Coi chừng!"), emitted)
+
+        // Câu "Watch out!" lặp lại lần 2 trong lúc ID 1 của lô vẫn đang chạy -> phải nhận ngay bản dịch đã stream để không kẹt isSettled=false
+        batcher.recordAndMaybeEnqueue("watch out", "Watch out!", "", false, SourceLanguage.ENGLISH)
+        runCurrent()
+        assertEquals(
+            listOf("watch out" to "Coi chừng!", "watch out" to "Coi chừng!"),
+            emitted
+        )
+
+        secondLineGate.complete(Unit)
+        runCurrent()
+        assertEquals(
+            listOf(
+                "watch out" to "Coi chừng!",
+                "watch out" to "Coi chừng!",
+                "the bridge is falling" to "Cây cầu sắp sập!"
+            ),
+            emitted
+        )
+    }
+
+    @Test
+    fun `toggling AI off mid-pipeline settles pending items instead of leaving them unsettled`() = runTest {
+        var aiEnabled = true
+        SettingsRepository.resetForTest(
+            SubtitleSettings(
+                movieMode = true,
+                aiRefineEnabled = true,
+                aiProviderModeCode = AiProviderMode.GEMINI_ONLY.code,
+                subtitleDisplayModeCode = SubtitleDisplayMode.HYBRID.code,
+                geminiApiKey = "test-key"
+            ),
+            quotaDate = "2026-12-28"
+        )
+        val fastGate = CompletableDeferred<String>()
+        val pipeline = TranslationPipeline(
+            scope = backgroundScope,
+            initialLanguage = SourceLanguage.ENGLISH,
+            fastTranslateOverride = { text, _ ->
+                if (text == "Where did you go?") fastGate.await() else "Nháp ML"
+            },
+            refineBatchOverride = { _, _, _ -> AiRefineResult.Skipped },
+            cooldownRemainingOverride = { 0L },
+            isAiRefineAvailableOverride = { aiEnabled }
+        )
+
+        pipeline.submitInput(TranslationInput.AudioFinal("Where did you go?"))
+        runCurrent()
+        // ML Kit trả về khi AI đang bật -> publishFinal tạo HistoryItem(isSettled = false)
+        // Sau đó AI bị tắt ngay trước khi batcher nhận (mô phỏng bằng việc tắt AI trong callback)
+        fastGate.complete("Bạn đã đi đâu?")
+        runCurrent()
+        assertEquals(listOf(SubtitleDisplaySegment("Bạn đã đi đâu?", isSettled = false)), pipeline.subtitle.value.segments)
+
+        // Người dùng tắt AI -> câu mới đi vào batcher bị từ chối nhưng vẫn tự settle sạch
+        aiEnabled = false
+        SettingsRepository.update(persist = false) { it.copy(aiRefineEnabled = false) }
+        pipeline.recordAndMaybeEnqueueAi(
+            key = AiDialogueBatcher.normalizeCacheKey("Where did you go?"),
+            sourceText = "Where did you go?",
+            currentVi = "Bạn đã đi đâu?",
+            alreadyRefined = false
+        )
+        runCurrent()
+        assertEquals(listOf(SubtitleDisplaySegment("Bạn đã đi đâu?", isSettled = true)), pipeline.subtitle.value.segments)
         pipeline.close()
     }
 }

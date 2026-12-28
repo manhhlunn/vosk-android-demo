@@ -271,18 +271,20 @@ internal class IncrementalIndexedLineParser(
         if (lineBuffer.isEmpty()) return emptyList()
         val tail = lineBuffer.toString()
         lineBuffer.clear()
-        val parsed = LocalLlmOutputParser.parseIndexedLine(
-            rawLine = tail,
-            targetMap = targetMap,
-            sourceLanguage = sourceLanguage,
-            includeTechRules = includeTechRules,
-            movieGenre = movieGenre
-        )
-        return if (parsed != null && emittedIds.add(parsed.first)) {
-            listOf(parsed)
-        } else {
-            emptyList()
+        val results = mutableListOf<Pair<Int, String>>()
+        for (line in tail.split('\n')) {
+            val parsed = LocalLlmOutputParser.parseIndexedLine(
+                rawLine = line,
+                targetMap = targetMap,
+                sourceLanguage = sourceLanguage,
+                includeTechRules = includeTechRules,
+                movieGenre = movieGenre
+            )
+            if (parsed != null && emittedIds.add(parsed.first)) {
+                results.add(parsed)
+            }
         }
+        return results
     }
 
     private fun drainVisibleText() {

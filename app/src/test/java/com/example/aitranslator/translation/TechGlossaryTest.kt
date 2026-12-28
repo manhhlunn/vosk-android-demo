@@ -122,4 +122,24 @@ class TechGlossaryTest {
             )
         )
     }
+
+    @Test
+    fun `postprocessTranslation canonicalizes tech RAM without altering lowercase ram verb`() {
+        assertEquals(
+            "Máy này có 16GB RAM rất nhanh.",
+            TechGlossary.postprocessTranslation(
+                source = "This laptop has 16GB ram and runs fast.",
+                translated = "Máy này có 16GB ram rất nhanh.",
+                includeTechRules = true
+            )
+        )
+        assertEquals(
+            "Họ định tông xe vào cổng và ăn chả ram.",
+            TechGlossary.postprocessTranslation(
+                source = "They will ram the gate.",
+                translated = "Họ định tông xe vào cổng và ăn chả ram.",
+                includeTechRules = true
+            )
+        )
+    }
 }

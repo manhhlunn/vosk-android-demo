@@ -3,10 +3,14 @@ package com.example.aitranslator.translation
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
+import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
@@ -128,6 +132,7 @@ object GeminiModelFetcher {
             var pagesFetched = 0
 
             while (pagesFetched < MAX_MODEL_PAGES) {
+                currentCoroutineContext().ensureActive()
                 pagesFetched++
                 val url = if (pageToken.isNullOrBlank()) {
                     MODELS_URL
@@ -140,19 +145,35 @@ object GeminiModelFetcher {
                     .get()
                     .build()
 
-                client.newCall(request).execute().use { response ->
-                    val body = response.body.string()
-                    if (!response.isSuccessful) {
-                        val msg = "HTTP ${response.code}: ${extractErrorMessage(body)}"
-                        Log.w(TAG, "Fetch models failed: $msg")
-                        if (allModels.isNotEmpty()) {
-                            return@withContext Result.success(sortAndDedupeModels(allModels))
-                        }
-                        return@withContext Result.failure(IllegalStateException(msg))
+                val call = client.newCall(request)
+                val job = currentCoroutineContext()[Job]
+                val cancelHandle = job?.invokeOnCompletion { cause ->
+                    if (cause is CancellationException) {
+                        call.cancel()
                     }
-                    val (pageModels, nextToken) = parseModelsPage(body)
-                    allModels.addAll(pageModels)
-                    pageToken = nextToken
+                }
+                try {
+                    call.execute().use { response ->
+                        val body = response.body.string()
+                        if (!response.isSuccessful) {
+                            val msg = "HTTP ${response.code}: ${extractErrorMessage(body)}"
+                            Log.w(TAG, "Fetch models failed: $msg")
+                            if (allModels.isNotEmpty()) {
+                                return@withContext Result.success(sortAndDedupeModels(allModels))
+                            }
+                            return@withContext Result.failure(IllegalStateException(msg))
+                        }
+                        val (pageModels, nextToken) = parseModelsPage(body)
+                        allModels.addAll(pageModels)
+                        pageToken = nextToken
+                    }
+                } catch (e: IOException) {
+                    if (job?.isCancelled == true) {
+                        throw CancellationException("Fetch Gemini models cancelled", e)
+                    }
+                    throw e
+                } finally {
+                    cancelHandle?.dispose()
                 }
 
                 if (pageToken.isNullOrBlank()) break

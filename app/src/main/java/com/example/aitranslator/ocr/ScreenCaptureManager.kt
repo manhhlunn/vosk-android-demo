@@ -10,6 +10,8 @@ import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.graphics.createBitmap
 import java.nio.ByteBuffer
@@ -23,6 +25,9 @@ class ScreenCaptureManager(
 ) {
     companion object {
         private const val RGBA_BYTES_PER_PIXEL = 4
+        private const val FRAME_INTERVAL_MS = 1000L
+        private const val MIN_RETRY_DELAY_MS = 150L
+        private const val BUSY_RETRY_DELAY_MS = 200L
 
         /**
          * Sao chép trực tiếp duy nhất vùng cắt [cropRect] từ RGBA [srcBuffer] vào mảng byte đích
@@ -88,15 +93,26 @@ class ScreenCaptureManager(
     private var displayDensityDpi: Int = initialDensityDpi.coerceAtLeast(1)
 
     private var captureThread: HandlerThread? = null
+    @Volatile
     private var captureHandler: Handler? = null
     private var imageReader: ImageReader? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var projectionCallback: MediaProjection.Callback? = null
     private var lastTime = 0L
+    private var hasDispatchedFrame = false
     private var reusableCropBytes: ByteArray? = null
+    private var pendingCropBytes: ByteArray? = null
+    private var pendingCropWidth: Int = 0
+    private var pendingCropHeight: Int = 0
+    private var pendingCropByteCount: Int = 0
+    private var hasPendingFrame: Boolean = false
+    private var pendingBusyRetried: Boolean = false
 
+    @Volatile
     private var cropRectProviderRef: (() -> Rect?)? = null
+    @Volatile
     private var canAcceptFrameRef: (() -> Boolean)? = null
+    @Volatile
     private var onCroppedFrameAvailableRef: ((Bitmap) -> Unit)? = null
 
     @Volatile
@@ -108,8 +124,127 @@ class ScreenCaptureManager(
     @Volatile
     private var isProjectionRevoked = false
 
+    private val pendingRetryRunnable: Runnable = Runnable {
+        dispatchPendingFrameIfReady()
+    }
+
+    init {
+        synchronized(captureLock) {
+            ensureProjectionCallbackRegisteredLocked()
+        }
+    }
+
+    private fun ensureProjectionCallbackRegisteredLocked() {
+        if (projectionCallback != null || isProjectionRevoked) return
+        val callback = object : MediaProjection.Callback() {
+            override fun onStop() {
+                super.onStop()
+                val shouldNotify = synchronized(captureLock) {
+                    if (isProjectionRevoked) {
+                        false
+                    } else {
+                        isProjectionRevoked = true
+                        true
+                    }
+                }
+                stopCapturing()
+                if (shouldNotify) {
+                    onProjectionStopped()
+                }
+            }
+
+            override fun onCapturedContentResize(width: Int, height: Int) {
+                updateDisplayMetrics(width, height, displayDensityDpi)
+            }
+        }
+        val mainLooper = Looper.getMainLooper()
+        try {
+            mediaProjection.registerCallback(callback, mainLooper?.let { Handler(it) })
+            projectionCallback = callback
+        } catch (e: Exception) {
+            Log.e("AITranslator", "Failed to register MediaProjection callback", e)
+        }
+    }
+
+    private fun clearPendingFrameLocked() {
+        hasPendingFrame = false
+        pendingBusyRetried = false
+        pendingCropWidth = 0
+        pendingCropHeight = 0
+        pendingCropByteCount = 0
+    }
+
+    private fun dispatchPendingFrameIfReady() {
+        if (isStopped || isPaused) return
+        val onFrame = onCroppedFrameAvailableRef ?: return
+        val handler = captureHandler ?: return
+
+        val canAccept = canAcceptFrameRef?.invoke() ?: false
+        if (!canAccept) {
+            val shouldReschedule = synchronized(bitmapLock) {
+                if (!hasPendingFrame || isStopped) {
+                    false
+                } else if (!pendingBusyRetried) {
+                    pendingBusyRetried = true
+                    true
+                } else {
+                    clearPendingFrameLocked()
+                    false
+                }
+            }
+            if (shouldReschedule) {
+                handler.removeCallbacks(pendingRetryRunnable)
+                handler.postDelayed(pendingRetryRunnable, BUSY_RETRY_DELAY_MS)
+            }
+            return
+        }
+
+        val now = SystemClock.elapsedRealtime()
+        val elapsed = if (hasDispatchedFrame) (now - lastTime).coerceAtLeast(0L) else FRAME_INTERVAL_MS
+        if (elapsed < FRAME_INTERVAL_MS) {
+            val stillPending = synchronized(bitmapLock) { hasPendingFrame && !isStopped }
+            if (stillPending) {
+                val delayMs = maxOf(FRAME_INTERVAL_MS - elapsed, MIN_RETRY_DELAY_MS)
+                handler.removeCallbacks(pendingRetryRunnable)
+                handler.postDelayed(pendingRetryRunnable, delayMs)
+            }
+            return
+        }
+
+        val cropped: Bitmap? = synchronized(bitmapLock) {
+            if (isStopped || !hasPendingFrame) return@synchronized null
+            val bytes = pendingCropBytes ?: return@synchronized null
+            val width = pendingCropWidth
+            val height = pendingCropHeight
+            val byteCount = pendingCropByteCount
+            clearPendingFrameLocked()
+            if (width <= 0 || height <= 0 || byteCount <= 0 || bytes.size < byteCount) {
+                null
+            } else {
+                createBitmap(width, height).also { bmp ->
+                    bmp.copyPixelsFromBuffer(ByteBuffer.wrap(bytes, 0, byteCount))
+                }
+            }
+        }
+
+        if (cropped != null) {
+            lastTime = now
+            hasDispatchedFrame = true
+            onFrame(cropped)
+        }
+    }
+
     fun setPaused(paused: Boolean) {
         isPaused = paused
+        if (!paused && !isStopped) {
+            val hasPending = synchronized(bitmapLock) { hasPendingFrame }
+            if (hasPending) {
+                captureHandler?.let { handler ->
+                    handler.removeCallbacks(pendingRetryRunnable)
+                    handler.post(pendingRetryRunnable)
+                }
+            }
+        }
     }
 
     @SuppressLint("WrongConstant")
@@ -122,13 +257,15 @@ class ScreenCaptureManager(
             if (displayWidth == safeW && displayHeight == safeH && displayDensityDpi == safeDpi) {
                 return
             }
-            displayWidth = safeW
-            displayHeight = safeH
-            displayDensityDpi = safeDpi
 
-            val activeDisplay = virtualDisplay ?: return
-            val handler = captureHandler ?: return
-            if (isStopped || isProjectionRevoked) return
+            val activeDisplay = virtualDisplay
+            val handler = captureHandler
+            if (activeDisplay == null || handler == null || isStopped || isProjectionRevoked) {
+                displayWidth = safeW
+                displayHeight = safeH
+                displayDensityDpi = safeDpi
+                return
+            }
 
             val oldReader = imageReader
             val newReader = ImageReader.newInstance(safeW, safeH, PixelFormat.RGBA_8888, 2)
@@ -138,13 +275,24 @@ class ScreenCaptureManager(
                 activeDisplay.resize(safeW, safeH, safeDpi)
                 activeDisplay.surface = newReader.surface
                 imageReader = newReader
+                displayWidth = safeW
+                displayHeight = safeH
+                displayDensityDpi = safeDpi
+                handler.removeCallbacks(pendingRetryRunnable)
                 synchronized(bitmapLock) {
                     reusableCropBytes = null
+                    pendingCropBytes = null
+                    clearPendingFrameLocked()
                 }
                 closeReaderSafelyOnHandler(oldReader, handler)
             } catch (e: Exception) {
                 Log.e("AITranslator", "Failed to resize VirtualDisplay", e)
-                try { newReader.close() } catch (_: Exception) {}
+                try {
+                    newReader.setOnImageAvailableListener(null, null)
+                } catch (_: Exception) {}
+                try {
+                    newReader.close()
+                } catch (_: Exception) {}
             }
         }
     }
@@ -161,6 +309,8 @@ class ScreenCaptureManager(
                 return
             }
 
+            ensureProjectionCallbackRegisteredLocked()
+
             cropRectProviderRef = cropRectProvider
             canAcceptFrameRef = canAcceptFrame
             onCroppedFrameAvailableRef = onCroppedFrameAvailable
@@ -168,11 +318,17 @@ class ScreenCaptureManager(
             if (virtualDisplay != null) {
                 isStopped = false
                 isPaused = false
+                hasDispatchedFrame = false
+                captureHandler?.removeCallbacks(pendingRetryRunnable)
+                synchronized(bitmapLock) {
+                    clearPendingFrameLocked()
+                }
                 return
             }
 
             isStopped = false
             isPaused = false
+            hasDispatchedFrame = false
 
             val thread = HandlerThread("ScreenCaptureThread").apply { start() }
             val handler = Handler(thread.looper)
@@ -186,25 +342,6 @@ class ScreenCaptureManager(
                 2
             )
             imageReader = reader
-
-            val callback = object : MediaProjection.Callback() {
-                override fun onStop() {
-                    super.onStop()
-                    val shouldNotify = !isProjectionRevoked
-                    isProjectionRevoked = true
-                    stopCapturing()
-                    if (shouldNotify) {
-                        onProjectionStopped()
-                    }
-                }
-            }
-            projectionCallback = callback
-
-            try {
-                mediaProjection.registerCallback(callback, handler)
-            } catch (e: Exception) {
-                Log.e("AITranslator", "Failed to register MediaProjection callback", e)
-            }
 
             val createdDisplay = try {
                 mediaProjection.createVirtualDisplay(
@@ -246,15 +383,11 @@ class ScreenCaptureManager(
             } ?: return@setOnImageAvailableListener
 
             try {
-                val canAccept = canAcceptFrameRef?.invoke() ?: false
-                if (isStopped || isPaused || !canAccept) return@setOnImageAvailableListener
+                if (isStopped || isPaused) return@setOnImageAvailableListener
 
-                val currentTime = System.currentTimeMillis()
-                // Quét tối đa 1 FPS (1000ms) để tiết kiệm pin & CPU
-                if (currentTime - lastTime < 1000L) return@setOnImageAvailableListener
-
+                // Gắn callback của vùng hiện tại với khung hình trước khi sao chép pixel.
+                val onFrame = onCroppedFrameAvailableRef ?: return@setOnImageAvailableListener
                 val cropRect = cropRectProviderRef?.invoke() ?: return@setOnImageAvailableListener
-                lastTime = currentTime
 
                 val frameWidth = image.width
                 val frameHeight = image.height
@@ -272,9 +405,59 @@ class ScreenCaptureManager(
                 val safeHeight = safeBottom - safeTop
                 if (safeWidth <= 0 || safeHeight <= 0) return@setOnImageAvailableListener
 
+                val currentTime = SystemClock.elapsedRealtime()
+                val elapsed = if (hasDispatchedFrame) {
+                    (currentTime - lastTime).coerceAtLeast(0L)
+                } else {
+                    FRAME_INTERVAL_MS
+                }
+                val canAccept = canAcceptFrameRef?.invoke() ?: false
+
+                // Quét tối đa 1 FPS (1000ms) để tiết kiệm pin & CPU; nếu bị throttle hoặc ML Kit đang bận,
+                // giữ lại vùng cắt mới nhất để xử lý bù khi hết throttle/hết bận (tránh mất chữ trên màn hình tĩnh).
+                if (elapsed < FRAME_INTERVAL_MS || !canAccept) {
+                    val savedPending = synchronized(bitmapLock) {
+                        if (isStopped) return@synchronized false
+                        val neededBytes = safeWidth * safeHeight * RGBA_BYTES_PER_PIXEL
+                        var pendingBytes = pendingCropBytes
+                        if (pendingBytes == null || pendingBytes.size < neededBytes) {
+                            pendingBytes = ByteArray(neededBytes)
+                            pendingCropBytes = pendingBytes
+                        }
+                        val copied = copyCroppedRgbaRegion(
+                            srcBuffer = buffer,
+                            frameWidth = frameWidth,
+                            frameHeight = frameHeight,
+                            pixelStride = pixelStride,
+                            rowStride = rowStride,
+                            cropLeft = safeLeft,
+                            cropTop = safeTop,
+                            cropRight = safeRight,
+                            cropBottom = safeBottom,
+                            outBytes = pendingBytes
+                        )
+                        if (copied) {
+                            pendingCropWidth = safeWidth
+                            pendingCropHeight = safeHeight
+                            pendingCropByteCount = neededBytes
+                            hasPendingFrame = true
+                            pendingBusyRetried = false
+                        }
+                        copied
+                    }
+                    if (savedPending) {
+                        val remainingMs = (FRAME_INTERVAL_MS - elapsed).coerceAtLeast(0L)
+                        val minDelay = if (!canAccept) BUSY_RETRY_DELAY_MS else MIN_RETRY_DELAY_MS
+                        handler.removeCallbacks(pendingRetryRunnable)
+                        handler.postDelayed(pendingRetryRunnable, maxOf(remainingMs, minDelay))
+                    }
+                    return@setOnImageAvailableListener
+                }
+
                 // Copy duy nhất vùng cắt (giảm ~85-95% RAM & băng thông so với Bitmap toàn màn hình)
                 val cropped: Bitmap? = synchronized(bitmapLock) {
                     if (isStopped) return@synchronized null
+                    clearPendingFrameLocked()
                     val neededBytes = safeWidth * safeHeight * RGBA_BYTES_PER_PIXEL
                     var cropBytes = reusableCropBytes
                     if (cropBytes == null || cropBytes.size < neededBytes) {
@@ -303,7 +486,10 @@ class ScreenCaptureManager(
                 }
 
                 if (cropped != null) {
-                    onCroppedFrameAvailableRef?.invoke(cropped)
+                    handler.removeCallbacks(pendingRetryRunnable)
+                    lastTime = currentTime
+                    hasDispatchedFrame = true
+                    onFrame(cropped)
                 }
             } catch (e: Exception) {
                 Log.e("AITranslator", "Screen frame processing failed", e)
@@ -335,6 +521,7 @@ class ScreenCaptureManager(
         synchronized(captureLock) {
             isStopped = true
             isPaused = true
+            hasDispatchedFrame = false
 
             projectionCallback?.let { cb ->
                 try {
@@ -355,8 +542,11 @@ class ScreenCaptureManager(
             captureHandler = null
             captureThread = null
 
+            handler?.removeCallbacks(pendingRetryRunnable)
             synchronized(bitmapLock) {
                 reusableCropBytes = null
+                pendingCropBytes = null
+                clearPendingFrameLocked()
             }
 
             if (readerToClose != null) {

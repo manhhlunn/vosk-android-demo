@@ -1,6 +1,7 @@
 package com.example.aitranslator.ui
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
@@ -29,7 +30,18 @@ import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
+    companion object {
+        private const val KEY_LAST_REQUESTED_PERMISSION = "last_requested_runtime_permission"
+        private const val KEY_PERMISSION_NOTICE = "permission_notice"
+        private const val KEY_PERMISSION_NOTICE_REASON = "permission_notice_reason"
+
+        private const val NOTICE_ACCESSIBILITY = "accessibility"
+        private const val NOTICE_OVERLAY = "overlay"
+        private const val NOTICE_AUDIO = "audio"
+    }
+
     private val permissionNoticeState = mutableStateOf<String?>(null)
+    private var permissionNoticeReason: String? = null
     private val permissionStatusState = mutableStateOf(AppPermissionStatus())
     private var lastRequestedRuntimePermission: String? = null
 
@@ -42,12 +54,14 @@ class MainActivity : ComponentActivity() {
             val audioGranted = grants[Manifest.permission.RECORD_AUDIO] == true ||
                 ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
             if (!audioGranted) {
-                permissionNoticeState.value =
-                    "Cần cấp quyền Micro (RECORD_AUDIO) để thu âm thanh nội bộ hệ thống trong chế độ ${mode.displayName}."
+                showPermissionNotice(
+                    "Cần cấp quyền Micro (RECORD_AUDIO) để thu âm thanh nội bộ hệ thống trong chế độ ${mode.displayName}.",
+                    reason = NOTICE_AUDIO
+                )
                 return@registerForActivityResult
             }
         }
-        permissionNoticeState.value = null
+        clearPermissionNotice()
         checkOverlayAndStart(mode)
     }
 
@@ -66,13 +80,30 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == RESULT_OK && result.data != null) {
+            if (SubtitleOverlayService.isRunning.value) {
+                return@registerForActivityResult
+            }
+            if (!Settings.canDrawOverlays(this)) {
+                showPermissionNotice(
+                    "Cần cấp quyền \"Xuất hiện trên cùng\" để hiển thị phụ đề nổi.",
+                    reason = NOTICE_OVERLAY
+                )
+                return@registerForActivityResult
+            }
             val currentSettings = SettingsRepository.settings.value
+            val mode = currentSettings.translationMode
+            if (mode == TranslationMode.LIVE_CAPTION) {
+                return@registerForActivityResult
+            }
+            if (!validateModePrerequisites(mode)) {
+                return@registerForActivityResult
+            }
             val serviceIntent = Intent(this, SubtitleOverlayService::class.java).apply {
                 putExtra("resultCode", result.resultCode)
                 putExtra("data", result.data)
                 putExtra("source_language", currentSettings.sourceLanguageCode)
                 putExtra("selected_model", currentSettings.sourceLanguage.voskModelDir)
-                putExtra("mode", currentSettings.translationMode.code)
+                putExtra("mode", mode.code)
             }
             ContextCompat.startForegroundService(this, serviceIntent)
         }
@@ -80,7 +111,15 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState != null) {
+            lastRequestedRuntimePermission = savedInstanceState.getString(KEY_LAST_REQUESTED_PERMISSION)
+            permissionNoticeState.value = savedInstanceState.getString(KEY_PERMISSION_NOTICE)
+            permissionNoticeReason = savedInstanceState.getString(KEY_PERMISSION_NOTICE_REASON)
+        }
         SettingsRepository.init(applicationContext)
+        if (!SubtitleOverlayService.isRunning.value) {
+            LiveCaptionSystemController.restorePendingSessionIfAny(this)
+        }
         refreshPermissionStatus()
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -98,13 +137,12 @@ class MainActivity : ComponentActivity() {
                 MainScreen(
                     permissionNotice = permissionNotice,
                     permissionStatus = permissionStatus,
-                    onDismissPermissionNotice = { permissionNoticeState.value = null },
+                    onDismissPermissionNotice = { clearPermissionNotice() },
                     onStartTranslation = { mode -> startTranslation(mode) },
                     onStopTranslation = { stopTranslation() },
+                    onUnlockTouch = { unlockOverlayTouch() },
                     onOpenOverlayPermission = { openOverlayPermissionSettings() },
-                    onOpenAccessibilitySettings = {
-                        startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                    },
+                    onOpenAccessibilitySettings = { openAccessibilitySettings() },
                     onRequestAudioPermission = {
                         requestOrOpenSettings(Manifest.permission.RECORD_AUDIO)
                     },
@@ -120,9 +158,36 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString(KEY_LAST_REQUESTED_PERMISSION, lastRequestedRuntimePermission)
+        outState.putString(KEY_PERMISSION_NOTICE, permissionNoticeState.value)
+        outState.putString(KEY_PERMISSION_NOTICE_REASON, permissionNoticeReason)
+    }
+
     override fun onResume() {
         super.onResume()
         refreshPermissionStatus()
+        val status = permissionStatusState.value
+        val shouldClearNotice = when (permissionNoticeReason) {
+            NOTICE_ACCESSIBILITY -> status.accessibilityGranted || status.writeSecureSettingsGranted
+            NOTICE_OVERLAY -> status.overlayGranted
+            NOTICE_AUDIO -> status.audioGranted
+            else -> false
+        }
+        if (shouldClearNotice) {
+            clearPermissionNotice()
+        }
+    }
+
+    private fun showPermissionNotice(message: String, reason: String? = null) {
+        permissionNoticeState.value = message
+        permissionNoticeReason = reason
+    }
+
+    private fun clearPermissionNotice() {
+        permissionNoticeState.value = null
+        permissionNoticeReason = null
     }
 
     private fun refreshPermissionStatus() {
@@ -144,7 +209,25 @@ class MainActivity : ComponentActivity() {
             Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
             "package:$packageName".toUri()
         )
-        startActivity(intent)
+        try {
+            startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            showPermissionNotice(
+                "Không mở được màn hình cấp quyền \"Xuất hiện trên cùng\". Hãy mở Cài đặt hệ thống để cấp thủ công.",
+                reason = NOTICE_OVERLAY
+            )
+        }
+    }
+
+    private fun openAccessibilitySettings() {
+        try {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        } catch (_: ActivityNotFoundException) {
+            showPermissionNotice(
+                "Không mở được màn hình Hỗ trợ tiếp cận (Accessibility). Hãy mở Cài đặt hệ thống để bật thủ công.",
+                reason = NOTICE_ACCESSIBILITY
+            )
+        }
     }
 
     private fun openAppSettings() {
@@ -152,26 +235,42 @@ class MainActivity : ComponentActivity() {
             Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
             "package:$packageName".toUri()
         )
-        startActivity(intent)
+        try {
+            startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            showPermissionNotice(
+                "Không mở được màn hình Thông tin ứng dụng. Hãy mở Cài đặt hệ thống để kiểm tra quyền thủ công."
+            )
+        }
     }
 
     private fun stopTranslation() {
         stopService(Intent(this, SubtitleOverlayService::class.java))
     }
 
+    private fun unlockOverlayTouch() {
+        if (SubtitleOverlayService.isRunning.value && SubtitleOverlayService.isTouchLocked.value) {
+            val intent = Intent(this, SubtitleOverlayService::class.java).apply {
+                action = SubtitleOverlayService.ACTION_TOGGLE_TOUCH_LOCK
+            }
+            startService(intent)
+        }
+    }
+
     private fun validateModePrerequisites(mode: TranslationMode): Boolean {
         if (mode == TranslationMode.AUDIO && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-            permissionNoticeState.value = "Chế độ Audio thu âm nội bộ yêu cầu Android 10 trở lên."
+            showPermissionNotice("Chế độ Audio thu âm nội bộ yêu cầu Android 10 trở lên.")
             return false
         }
         if (mode == TranslationMode.LIVE_TRANSLATE) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-                permissionNoticeState.value = "Chế độ Live Translate thu âm nội bộ yêu cầu Android 10 trở lên."
+                showPermissionNotice("Chế độ Live Translate thu âm nội bộ yêu cầu Android 10 trở lên.")
                 return false
             }
             if (SettingsRepository.settings.value.effectiveGeminiApiKeys.isEmpty()) {
-                permissionNoticeState.value =
+                showPermissionNotice(
                     "Chế độ Live Translate cần ít nhất 1 Gemini API Key.\n\nHãy mở tab Phim & AI để thêm API Key rồi thử lại."
+                )
                 return false
             }
         }
@@ -201,6 +300,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun checkOverlayAndStart(mode: TranslationMode) {
+        if (SubtitleOverlayService.isRunning.value) {
+            return
+        }
         if (!Settings.canDrawOverlays(this)) {
             openOverlayPermissionSettings()
             return
@@ -215,9 +317,11 @@ class MainActivity : ComponentActivity() {
                 !LiveCaptionSystemController.hasWriteSecureSettings(this) &&
                 !PermissionStatusChecker.isAccessibilityServiceEnabled(this)
             ) {
-                permissionNoticeState.value =
-                    "Chưa bật quyền Accessibility cho Live Caption.\n\nBạn có thể bật thủ công trong Cài đặt → Hỗ trợ tiếp cận, hoặc cấp WRITE_SECURE_SETTINGS 1 lần qua ADB (xem tab Quyền) để app tự động bật/tắt cả Accessibility và Live Caption của máy."
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                showPermissionNotice(
+                    "Chưa bật quyền Accessibility cho Live Caption.\n\nBạn có thể bật thủ công trong Cài đặt → Hỗ trợ tiếp cận, hoặc cấp WRITE_SECURE_SETTINGS một lần qua ADB (xem tab Quyền) để ứng dụng tự bật các tính năng còn thiếu và khôi phục cài đặt khi dừng dịch.",
+                    reason = NOTICE_ACCESSIBILITY
+                )
+                openAccessibilitySettings()
                 return
             }
             val serviceIntent = Intent(this, SubtitleOverlayService::class.java).apply {

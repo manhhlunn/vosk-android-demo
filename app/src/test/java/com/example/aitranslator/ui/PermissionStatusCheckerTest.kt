@@ -45,6 +45,29 @@ class PermissionStatusCheckerTest {
     }
 
     @Test
+    fun `matchesEnabledAccessibilitySetting returns false when master accessibility toggle is off`() {
+        val pkg = "com.example.aitranslator"
+        val fullClass = "com.example.aitranslator.livecaption.LiveCaptionAccessibilityService"
+
+        assertFalse(
+            PermissionStatusChecker.matchesEnabledAccessibilitySetting(
+                enabledServicesSetting = "$pkg/$fullClass",
+                expectedPackage = pkg,
+                expectedClass = fullClass,
+                accessibilityMasterEnabled = false
+            )
+        )
+        assertTrue(
+            PermissionStatusChecker.matchesEnabledAccessibilitySetting(
+                enabledServicesSetting = "$pkg/$fullClass",
+                expectedPackage = pkg,
+                expectedClass = fullClass,
+                accessibilityMasterEnabled = true
+            )
+        )
+    }
+
+    @Test
     fun `missingRequiredFor returns mode-specific missing permissions`() {
         val noneGranted = AppPermissionStatus(
             overlayGranted = false,

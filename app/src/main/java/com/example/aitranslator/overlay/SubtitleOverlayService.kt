@@ -18,7 +18,9 @@ import android.os.Looper
 import android.os.Parcelable
 import android.util.Log
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.annotation.RequiresApi
+import androidx.core.app.NotificationManagerCompat
 import com.example.aitranslator.audio.AudioCaptureManager
 import com.example.aitranslator.audio.SttResult
 import com.example.aitranslator.audio.VoskSttManager
@@ -64,6 +66,9 @@ class SubtitleOverlayService : Service() {
 
         private val _activeMode = MutableStateFlow(TranslationMode.AUDIO)
         val activeMode: StateFlow<TranslationMode> = _activeMode.asStateFlow()
+
+        private val _isTouchLocked = MutableStateFlow(false)
+        val isTouchLocked: StateFlow<Boolean> = _isTouchLocked.asStateFlow()
     }
 
     private lateinit var windowManager: WindowManager
@@ -93,65 +98,158 @@ class SubtitleOverlayService : Service() {
     private var lastOcrDisplayMetrics: Triple<Int, Int, Int>? = null
 
     private var pendingStopJob: Job? = null
-    private var managedLiveCaptionSystemSession: Boolean = false
+    private var liveCaptionCollectorJob: Job? = null
+    private var liveCaptionSession: LiveCaptionSystemController.Session? = null
+    private var hasStartedMode = false
+
+    @Volatile
+    private var isServiceDestroyed = false
+
+    @Volatile
+    private var isStoppingWithNotice = false
+
     private val serviceJob = SupervisorJob()
     private val serviceScope = CoroutineScope(Dispatchers.IO + serviceJob)
+
+    private fun currentNotificationLanguage(): SourceLanguage =
+        if (this::translationPipeline.isInitialized) {
+            translationPipeline.currentSourceLanguage
+        } else {
+            SettingsRepository.settings.value.sourceLanguage
+        }
 
     private fun updateNotification() {
         notificationHelper.notify(
             mode = _activeMode.value,
             isLiveCaptionPinned = overlayController.isLiveCaptionPinned.value,
-            isTouchLocked = overlayController.isTouchLocked.value
+            isTouchLocked = overlayController.isTouchLocked.value,
+            sourceLanguage = currentNotificationLanguage()
         )
     }
 
-    private fun startForegroundSpecialUse() {
-        val notification = notificationHelper.build(mode = _activeMode.value)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(
-                OverlayNotificationHelper.NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            )
-        } else {
-            startForeground(OverlayNotificationHelper.NOTIFICATION_ID, notification)
+    private fun handleOverlayControlStateChanged() {
+        val wasLocked = _isTouchLocked.value
+        val nowLocked = overlayController.isTouchLocked.value
+        _isTouchLocked.value = nowLocked
+        updateNotification()
+        if (!wasLocked && nowLocked && !NotificationManagerCompat.from(this).areNotificationsEnabled()) {
+            try {
+                Toast.makeText(
+                    this,
+                    "Đã khóa chạm. Mở ứng dụng AI Translator để mở khóa.",
+                    Toast.LENGTH_LONG
+                ).show()
+            } catch (_: Exception) {}
         }
     }
 
-    private fun startForegroundForMediaProjection() {
-        val notification = notificationHelper.build(mode = _activeMode.value)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(
-                OverlayNotificationHelper.NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            )
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                OverlayNotificationHelper.NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            )
-        } else {
-            startForeground(OverlayNotificationHelper.NOTIFICATION_ID, notification)
+    private fun startForegroundSpecialUse(): Boolean {
+        val notification = notificationHelper.build(
+            mode = _activeMode.value,
+            isLiveCaptionPinned = if (this::overlayController.isInitialized) overlayController.isLiveCaptionPinned.value else false,
+            isTouchLocked = if (this::overlayController.isInitialized) overlayController.isTouchLocked.value else false,
+            sourceLanguage = currentNotificationLanguage()
+        )
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(
+                    OverlayNotificationHelper.NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                )
+            } else {
+                startForeground(OverlayNotificationHelper.NOTIFICATION_ID, notification)
+            }
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to start foreground service (specialUse): ${e.message}", e)
+            false
+        }
+    }
+
+    private fun startForegroundForMediaProjection(): Boolean {
+        val notification = notificationHelper.build(
+            mode = _activeMode.value,
+            isLiveCaptionPinned = if (this::overlayController.isInitialized) overlayController.isLiveCaptionPinned.value else false,
+            isTouchLocked = if (this::overlayController.isInitialized) overlayController.isTouchLocked.value else false,
+            sourceLanguage = currentNotificationLanguage()
+        )
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(
+                    OverlayNotificationHelper.NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                )
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    OverlayNotificationHelper.NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                )
+            } else {
+                startForeground(OverlayNotificationHelper.NOTIFICATION_ID, notification)
+            }
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to start foreground service (mediaProjection): ${e.message}", e)
+            false
         }
     }
 
     private fun stopWithNotice(message: String) {
+        isStoppingWithNotice = true
         mainHandler.post {
+            if (isServiceDestroyed) return@post
             stopMediaProjectionResources()
             translationPipeline.updateDirectSubtitle(message)
             pendingStopJob?.cancel()
             pendingStopJob = serviceScope.launch(Dispatchers.Main) {
                 delay(ERROR_STOP_DELAY_MS)
-                stopSelf()
+                if (!isServiceDestroyed) {
+                    stopSelf()
+                }
+            }
+        }
+    }
+
+    private fun startLiveCaptionCollector(skipDebounceFirst: Boolean): Job {
+        var skipFirst = skipDebounceFirst
+        return serviceScope.launch {
+            while (coroutineContext[Job]?.isActive == true) {
+                try {
+                    LiveCaptionBridge.captionFlow.collect { captionData ->
+                        try {
+                            if (_activeMode.value == TranslationMode.LIVE_CAPTION && !isStoppingWithNotice) {
+                                val skipDebounce = skipFirst
+                                skipFirst = false
+                                translationPipeline.submitInputSuspend(
+                                    TranslationInput.LiveCaption(captionData, skipDebounce = skipDebounce)
+                                )
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Throwable) {
+                            Log.e(TAG, "Lỗi xử lý caption item: ${e.message}", e)
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    Log.e(TAG, "Lỗi vòng lặp captionFlow: ${e.message}", e)
+                    delay(500L)
+                }
             }
         }
     }
 
     override fun onCreate() {
         super.onCreate()
+        isServiceDestroyed = false
+        isStoppingWithNotice = false
         SettingsRepository.init(applicationContext)
+        _activeMode.value = SettingsRepository.settings.value.translationMode
+        _isTouchLocked.value = false
         _isRunning.value = true
         notificationHelper = OverlayNotificationHelper(this).apply { createChannel() }
         startForegroundSpecialUse()
@@ -174,7 +272,7 @@ class SubtitleOverlayService : Service() {
             translationPipeline = translationPipeline,
             activeModeFlow = _activeMode,
             liveTranslateStateFlow = _liveTranslateState,
-            onOverlayControlStateChanged = { updateNotification() },
+            onOverlayControlStateChanged = { handleOverlayControlStateChanged() },
             onReopenOcrSelector = { reopenOcrRegionSelector() },
             onToggleOcrPause = { toggleOcrPause() }
         )
@@ -182,7 +280,7 @@ class SubtitleOverlayService : Service() {
         liveCaptionCoordinator = LiveCaptionCoordinator(
             scope = serviceScope,
             translationPipeline = translationPipeline,
-            isLiveCaptionActive = { _activeMode.value == TranslationMode.LIVE_CAPTION },
+            isLiveCaptionActive = { _activeMode.value == TranslationMode.LIVE_CAPTION && !isStoppingWithNotice },
             onUpdateOverlayBounds = { bounds ->
                 withContext(Dispatchers.Main) {
                     overlayController.updateLiveCaptionPosition(bounds)
@@ -192,84 +290,8 @@ class SubtitleOverlayService : Service() {
 
         overlayController.initMainOverlay()
 
-        // Đồng bộ ngôn ngữ nguồn khi người dùng đổi trong Settings lúc service đang chạy
-        serviceScope.launch {
-            SettingsRepository.settings
-                .map { it.sourceLanguage }
-                .distinctUntilChanged()
-                .drop(1)
-                .collect { lang ->
-                    translationPipeline.setSourceLanguage(lang)
-                    liveCaptionCoordinator.clearLanguageState()
-                    ocrManager?.updateLanguage(lang)
-                    updateNotification()
-                    if (
-                        _activeMode.value == TranslationMode.AUDIO &&
-                        mediaProjection != null &&
-                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
-                    ) {
-                        withContext(Dispatchers.Main) {
-                            reloadAudioModelForLanguage(lang)
-                        }
-                    }
-                }
-        }
-
-        // Đồng bộ cấu hình AI Local (bật/tắt, mode, model, backend) khi người dùng đổi lúc service đang chạy
-        serviceScope.launch {
-            SettingsRepository.settings
-                .map {
-                    listOf(
-                        it.aiRefineEnabled,
-                        it.aiProviderMode,
-                        it.localLlmModelId,
-                        it.localLlmCustomModelPath,
-                        it.localLlmBackend
-                    )
-                }
-                .distinctUntilChanged()
-                .drop(1)
-                .collect {
-                    val current = SettingsRepository.settings.value
-                    translationPipeline.unloadLocalAi()
-                    if (
-                        _activeMode.value != TranslationMode.LIVE_TRANSLATE &&
-                        current.aiRefineEnabled &&
-                        current.aiProviderMode == AiProviderMode.LOCAL_ONLY
-                    ) {
-                        translationPipeline.warmUpLocalAiIfNeeded()
-                    }
-                }
-        }
-
-        // Đồng bộ thể loại phim cho Live Translate khi đang chạy
-        serviceScope.launch {
-            SettingsRepository.settings
-                .map { it.movieGenreCode }
-                .distinctUntilChanged()
-                .drop(1)
-                .collect {
-                    if (_activeMode.value == TranslationMode.LIVE_TRANSLATE) {
-                        liveTranslateClient?.restartSessionForConfigChange()
-                    }
-                }
-        }
-
-        // Tự thử kết nối lại Live Translate & reset cooldown Gemini khi người dùng đổi/thêm API Key
-        serviceScope.launch {
-            SettingsRepository.settings
-                .map { it.effectiveGeminiApiKeys }
-                .distinctUntilChanged()
-                .drop(1)
-                .collect {
-                    translationPipeline.resetAiSession()
-                    if (_activeMode.value == TranslationMode.LIVE_TRANSLATE) {
-                        liveTranslateClient?.retryIfInError()
-                    }
-                }
-        }
-
-        // Đồng bộ kiểu hiển thị Live Caption (Đặt dưới/trên vs Full Cover) ngay lập tức
+        // Chỉ đồng bộ nóng kiểu hiển thị Live Caption (thuần UI overlay).
+        // Cấu hình lõi (ngôn ngữ, AI, model, chế độ) được khóa khi đang dịch để tránh race condition.
         serviceScope.launch {
             SettingsRepository.settings
                 .map { it.liveCaptionDisplayStyle }
@@ -285,37 +307,13 @@ class SubtitleOverlayService : Service() {
         // Luồng STT (AUDIO mode) -> đi qua cổng hợp nhất TranslationPipeline.submitInput
         serviceScope.launch {
             sttManager.sttState.collect { state ->
-                if (_activeMode.value == TranslationMode.AUDIO) {
+                if (!isStoppingWithNotice && _activeMode.value == TranslationMode.AUDIO) {
                     when (state) {
                         is SttResult.Partial -> translationPipeline.submitInput(TranslationInput.AudioDraft(state.text))
                         is SttResult.Final -> translationPipeline.submitInput(TranslationInput.AudioFinal(state.text))
                         is SttResult.Error -> translationPipeline.updateDirectSubtitle("⚠️ Lỗi STT: ${state.msg}")
                         SttResult.Idle -> {}
                     }
-                }
-            }
-        }
-
-        // Luồng Live Caption (AccessibilityService -> Bridge) -> đi qua cổng hợp nhất TranslationPipeline.submitInputSuspend
-        serviceScope.launch {
-            while (coroutineContext[Job]?.isActive == true) {
-                try {
-                    LiveCaptionBridge.captionFlow.collect { captionData ->
-                        try {
-                            if (_activeMode.value == TranslationMode.LIVE_CAPTION) {
-                                translationPipeline.submitInputSuspend(TranslationInput.LiveCaption(captionData))
-                            }
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Throwable) {
-                            Log.e(TAG, "Lỗi xử lý caption item: ${e.message}", e)
-                        }
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Throwable) {
-                    Log.e(TAG, "Lỗi vòng lặp captionFlow: ${e.message}", e)
-                    delay(500L)
                 }
             }
         }
@@ -346,10 +344,18 @@ class SubtitleOverlayService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_RESNAP_LIVE_CAPTION -> {
+                if (!hasStartedMode) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
                 overlayController.unpinLiveCaption()
                 return if (_activeMode.value == TranslationMode.LIVE_CAPTION) START_STICKY else START_NOT_STICKY
             }
             ACTION_TOGGLE_TOUCH_LOCK -> {
+                if (!hasStartedMode) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
                 overlayController.toggleTouchLocked()
                 return if (_activeMode.value == TranslationMode.LIVE_CAPTION) START_STICKY else START_NOT_STICKY
             }
@@ -357,6 +363,7 @@ class SubtitleOverlayService : Service() {
 
         pendingStopJob?.cancel()
         pendingStopJob = null
+        isStoppingWithNotice = false
 
         val mode = intent?.getStringExtra("mode")?.let { TranslationMode.fromCode(it) }
             ?: SettingsRepository.settings.value.translationMode
@@ -368,50 +375,74 @@ class SubtitleOverlayService : Service() {
         if (SettingsRepository.settings.value.translationMode != mode) {
             SettingsRepository.update { it.copy(lastMode = mode.code) }
         }
-        LiveCaptionBridge.isActive = mode == TranslationMode.LIVE_CAPTION
-        translationPipeline.setSourceLanguage(language)
+        if (language != translationPipeline.currentSourceLanguage) {
+            liveCaptionCoordinator.clearLanguageState(resetPipeline = false)
+            translationPipeline.setSourceLanguage(language)
+        }
 
         if (mode == TranslationMode.LIVE_CAPTION) {
+            liveCaptionCollectorJob?.cancel()
+            liveCaptionCollectorJob = null
+            LiveCaptionBridge.isActive = false
             startForegroundSpecialUse()
             stopMediaProjectionResources()
+            liveCaptionCoordinator.cancelActiveJobs()
+            translationPipeline.resetInputSession()
             overlayController.resetLiveCaptionPin()
             overlayController.setTouchLocked(false)
+            overlayController.ensureAttached()
             updateNotification()
 
-            val autoStart = LiveCaptionSystemController.onStartLiveCaptionSession(this)
-            if (autoStart.hasWriteSecurePermission) {
-                managedLiveCaptionSystemSession = true
+            if (liveCaptionSession == null) {
+                liveCaptionSession = LiveCaptionSystemController.startSession(this)
             }
 
-            val latest = LiveCaptionBridge.lastCaptionData
-            if (latest != null && latest.isVisible && latest.text.isNotBlank() && latest.bounds.width() > 0) {
-                overlayController.updateLiveCaptionPosition(latest.bounds)
-                serviceScope.launch {
-                    translationPipeline.submitInputSuspend(
-                        TranslationInput.LiveCaption(latest, skipDebounce = true)
-                    )
+            val activeLatest = LiveCaptionBridge.lastCaptionData
+                ?.takeIf { it.isVisible && it.text.isNotBlank() }
+            val hasValidBounds = activeLatest != null &&
+                activeLatest.bounds.width() > 0 &&
+                activeLatest.bounds.height() > 0
+
+            if (activeLatest != null) {
+                if (hasValidBounds) {
+                    overlayController.updateLiveCaptionPosition(activeLatest.bounds)
+                } else {
+                    overlayController.resetOverlayToBottomDefault()
                 }
             } else {
+                LiveCaptionBridge.clear()
                 overlayController.resetOverlayToBottomDefault()
                 translationPipeline.updateDirectSubtitle("🟢 Live Caption: Đang chờ âm thanh / phụ đề...")
+            }
+
+            LiveCaptionBridge.isActive = true
+            liveCaptionCollectorJob = startLiveCaptionCollector(skipDebounceFirst = activeLatest != null)
+
+            if (activeLatest == null || !hasValidBounds) {
                 LiveCaptionAccessibilityService.requestSnapshot()
-                if (autoStart.hasWriteSecurePermission) {
+                if (liveCaptionSession != null) {
                     // Đợi hệ thống bind LiveCaptionAccessibilityService (~300-600ms) rồi quét lại cửa sổ
                     serviceScope.launch {
                         delay(600L)
-                        if (_activeMode.value == TranslationMode.LIVE_CAPTION) {
+                        if (!isServiceDestroyed && _activeMode.value == TranslationMode.LIVE_CAPTION) {
                             LiveCaptionAccessibilityService.requestSnapshot()
                         }
                     }
                 }
             }
+            hasStartedMode = true
             return START_STICKY
         }
 
-        // AUDIO hoặc OCR
-        if (managedLiveCaptionSystemSession) {
-            managedLiveCaptionSystemSession = false
-            LiveCaptionSystemController.onStopLiveCaptionSession(this)
+        // AUDIO, LIVE_TRANSLATE hoặc OCR
+        liveCaptionCollectorJob?.cancel()
+        liveCaptionCollectorJob = null
+        LiveCaptionBridge.isActive = false
+        if (liveCaptionSession != null) {
+            liveCaptionSession?.stop()
+            liveCaptionSession = null
+        } else {
+            LiveCaptionSystemController.restorePendingSessionIfAny(this)
         }
         liveCaptionCoordinator.cancelActiveJobs()
         LiveCaptionBridge.clear()
@@ -431,7 +462,10 @@ class SubtitleOverlayService : Service() {
             return START_NOT_STICKY
         }
 
-        startForegroundForMediaProjection()
+        if (!startForegroundForMediaProjection()) {
+            stopWithNotice("⚠️ Không thể khởi chạy quyền chia sẻ màn hình/âm thanh")
+            return START_NOT_STICKY
+        }
         stopMediaProjectionResources()
 
         val mpManager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
@@ -450,6 +484,7 @@ class SubtitleOverlayService : Service() {
         when (mode) {
             TranslationMode.AUDIO -> {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    hasStartedMode = true
                     registerAudioProjectionCallback(acquiredProjection)
                     reloadAudioModelForLanguage(language)
                 } else {
@@ -462,11 +497,13 @@ class SubtitleOverlayService : Service() {
                 } else if (SettingsRepository.settings.value.effectiveGeminiApiKeys.isEmpty()) {
                     stopWithNotice("⚠️ Chưa có Gemini API Key cho Live Translate")
                 } else {
+                    hasStartedMode = true
                     registerAudioProjectionCallback(acquiredProjection)
                     startLiveTranslateSession()
                 }
             }
             TranslationMode.OCR -> {
+                hasStartedMode = true
                 ocrManager = OcrManager(language)
                 val (widthPixels, heightPixels) = screenDimensions()
                 val densityDpi = resources.configuration.densityDpi
@@ -481,7 +518,6 @@ class SubtitleOverlayService : Service() {
                         stopWithNotice("⚠️ Quyền chia sẻ màn hình đã bị dừng")
                     }
                 )
-                overlayController.setOcrPaused(false)
                 openOcrSelectorAndCapture()
             }
             TranslationMode.LIVE_CAPTION -> Unit
@@ -532,16 +568,20 @@ class SubtitleOverlayService : Service() {
 
     private fun openOcrSelectorAndCapture() {
         screenCaptureManager?.setPaused(true)
+        overlayController.setOcrPaused(true)
         overlayController.showOcrSelector { selectedRect ->
+            val manager = ocrManager ?: return@showOcrSelector
+            val region = manager.beginRegion()
+            translationPipeline.resetInputSession()
             activeOcrRect = selectedRect
-            ocrManager?.resetLastText()
             overlayController.setOcrPaused(false)
             screenCaptureManager?.startCapturing(
                 cropRectProvider = { activeOcrRect },
-                canAcceptFrame = { ocrManager?.isBusy() == false },
+                canAcceptFrame = { !manager.isBusy() },
                 onCroppedFrameAvailable = { croppedBitmap ->
-                    ocrManager?.processCroppedBitmap(
+                    manager.processCroppedBitmap(
                         cropped = croppedBitmap,
+                        region = region,
                         onBlank = { translationPipeline.submitInput(TranslationInput.OcrBlank) },
                         onResult = { text -> translationPipeline.submitInput(TranslationInput.OcrText(text)) }
                     )
@@ -558,6 +598,7 @@ class SubtitleOverlayService : Service() {
 
     private fun toggleOcrPause() {
         if (_activeMode.value != TranslationMode.OCR) return
+        if (overlayController.isOcrSelectorOpen || activeOcrRect == null) return
         val nextPaused = !overlayController.isOcrPaused.value
         overlayController.setOcrPaused(nextPaused)
         screenCaptureManager?.setPaused(nextPaused)
@@ -596,7 +637,7 @@ class SubtitleOverlayService : Service() {
         val client = GeminiLiveTranslateClient(
             scope = serviceScope,
             onSubtitleUpdate = { state, reason ->
-                if (_activeMode.value == TranslationMode.LIVE_TRANSLATE && liveTranslateClient === createdClient) {
+                if (!isStoppingWithNotice && _activeMode.value == TranslationMode.LIVE_TRANSLATE && liveTranslateClient === createdClient) {
                     translationPipeline.emitExternalSubtitle(state, reason)
                 }
             }
@@ -643,7 +684,7 @@ class SubtitleOverlayService : Service() {
     private fun stopMediaProjectionResources() {
         stopAudioCapture()
         stopLiveTranslateClient()
-        sttManager.stop()
+        sttManager.stop(emitFinal = false)
         screenCaptureManager?.stopCapturing()
         screenCaptureManager = null
         ocrManager?.close()
@@ -677,18 +718,23 @@ class SubtitleOverlayService : Service() {
     }
 
     override fun onDestroy() {
+        isServiceDestroyed = true
+        hasStartedMode = false
+        mainHandler.removeCallbacksAndMessages(null)
         super.onDestroy()
         _isRunning.value = false
+        _isTouchLocked.value = false
+        liveCaptionCollectorJob?.cancel()
+        liveCaptionCollectorJob = null
         LiveCaptionBridge.isActive = false
-        if (managedLiveCaptionSystemSession) {
-            managedLiveCaptionSystemSession = false
-            LiveCaptionSystemController.onStopLiveCaptionSession(this)
-        }
+        liveCaptionSession?.stop()
+        liveCaptionSession = null
         pendingStopJob?.cancel()
         liveCaptionCoordinator.cancelActiveJobs()
         LiveCaptionBridge.clear()
         LiveCaptionAccessibilityService.resetState()
         stopMediaProjectionResources()
+        if (this::sttManager.isInitialized) sttManager.close()
         serviceJob.cancel()
         translationPipeline.close()
         overlayController.destroy()

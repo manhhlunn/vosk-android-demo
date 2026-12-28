@@ -814,4 +814,145 @@ class LiveCaptionCoordinatorTest {
 
         pipeline.close()
     }
+
+    @Test
+    fun `comma-ending cached draft enqueues AI refinement when finalized alongside a new uncached line`() = runTest {
+        SettingsRepository.resetForTest(
+            SubtitleSettings(
+                movieMode = true,
+                aiRefineEnabled = true,
+                subtitleDisplayModeCode = SubtitleDisplayMode.HYBRID.code,
+                geminiTriggerWords = 6,
+                geminiApiKey = "test-key"
+            ),
+            quotaDate = "2026-12-28"
+        )
+        val refinedSources = CopyOnWriteArrayList<String>()
+        val pipeline = TranslationPipeline(
+            scope = backgroundScope,
+            initialLanguage = SourceLanguage.ENGLISH,
+            fastTranslateOverride = { text, _ ->
+                when (text) {
+                    "Wait a second," -> "Chờ một chút,"
+                    "Wait a second." -> "Chờ một chút."
+                    "Where did everyone go right now?" -> "Mọi người đi đâu hết rồi?"
+                    else -> "ML:$text"
+                }
+            },
+            accurateTranslateOverride = { _, _ -> null },
+            refineBatchOverride = { _, targets, _ ->
+                targets.forEach { refinedSources.add(it.sourceText) }
+                AiRefineResult.Success(targets.associate { it.id to "AI: ${it.sourceText}" })
+            },
+            cooldownRemainingOverride = { 0L },
+            isAiRefineAvailableOverride = { true }
+        )
+        val coordinator = LiveCaptionCoordinator(
+            scope = backgroundScope,
+            translationPipeline = pipeline,
+            isLiveCaptionActive = { true },
+            onUpdateOverlayBounds = {}
+        )
+
+        // 1. Dòng kết thúc bằng dấu phẩy được cache (isCacheWorthy = true, isSettled = false) nhưng chưa hoàn chỉnh nên chưa gọi AI
+        coordinator.handleCaptionData(CaptionData("Wait a second,", Rect()), skipDebounce = true)
+        runCurrent()
+        assertTrue(refinedSources.isEmpty())
+
+        // 2. Dòng đó kết thúc bằng dấu chấm đi kèm một câu mới chưa có trong cache (allCached = false -> vào translateLineFastOrCached)
+        coordinator.handleCaptionData(
+            CaptionData("Wait a second.\nWhere did everyone go right now?", Rect()),
+            skipDebounce = true
+        )
+        advanceTimeBy(1_500L)
+        runCurrent()
+
+        assertTrue("Câu kết thúc dấu phẩy sau khi hoàn chỉnh phải được đẩy AI", refinedSources.contains("Wait a second."))
+        assertTrue(pipeline.subtitle.value.segments.all { it.isSettled })
+        assertEquals(
+            "AI: Wait a second. AI: Where did everyone go right now?",
+            pipeline.subtitle.value.translatedText
+        )
+        pipeline.close()
+    }
+
+    @Test
+    fun `AI_ONLY does not starve in-flight trivial translation on 60ms events and applies retry backoff on offline failure`() = runTest {
+        SettingsRepository.resetForTest(
+            SubtitleSettings(
+                movieMode = true,
+                aiRefineEnabled = true,
+                subtitleDisplayModeCode = SubtitleDisplayMode.AI_ONLY.code,
+                geminiTriggerWords = 10,
+                geminiApiKey = "test-key"
+            ),
+            quotaDate = "2026-12-28"
+        )
+        val fastCalls = AtomicInteger(0)
+        var failOffline = false
+        val pipeline = TranslationPipeline(
+            scope = backgroundScope,
+            initialLanguage = SourceLanguage.ENGLISH,
+            fastTranslateOverride = { text, _ ->
+                fastCalls.incrementAndGet()
+                delay(180L)
+                if (failOffline) null else if (text == "Ok.") "Được." else "ML:$text"
+            },
+            accurateTranslateOverride = { _, _ -> null },
+            accurateBatchOverride = { _, _ -> emptyMap() },
+            refineBatchOverride = { _, targets, _ ->
+                AiRefineResult.Success(targets.associate { it.id to "AI: ${it.sourceText}" })
+            },
+            cooldownRemainingOverride = { 0L },
+            isAiRefineAvailableOverride = { true }
+        )
+        val coordinator = LiveCaptionCoordinator(
+            scope = backgroundScope,
+            translationPipeline = pipeline,
+            isLiveCaptionActive = { true },
+            onUpdateOverlayBounds = {},
+            clockMs = { testScheduler.currentTime }
+        )
+
+        // 1. Các khung mới cách nhau 60ms khi "Ok." đang dịch chậm 180ms -> KHÔNG được hủy lặp lại job đang dịch "Ok."
+        coordinator.handleCaptionData(CaptionData("Ok.", Rect()), skipDebounce = false)
+        advanceTimeBy(60L)
+        runCurrent()
+        coordinator.handleCaptionData(CaptionData("Ok.\nWe", Rect()), skipDebounce = false)
+        advanceTimeBy(60L)
+        runCurrent()
+        coordinator.handleCaptionData(CaptionData("Ok.\nWe are", Rect()), skipDebounce = false)
+        advanceTimeBy(100L)
+        runCurrent()
+
+        assertEquals(1, fastCalls.get())
+        assertEquals("Được.", pipeline.subtitle.value.translatedText)
+
+        // 2. Khi câu ngắn lỗi offline (ML Kit + HTTP đều null) -> áp dụng backoff 2s tránh bão request 16 req/s
+        failOffline = true
+        fastCalls.set(0)
+        coordinator.handleCaptionData(CaptionData("Ok.\nHey.", Rect()), skipDebounce = false)
+        advanceTimeBy(200L)
+        runCurrent()
+        assertEquals(1, fastCalls.get())
+
+        // Các sự kiện liên tiếp trong cửa sổ 2s không gọi lại
+        repeat(5) {
+            advanceTimeBy(100L)
+            coordinator.handleCaptionData(CaptionData("Ok.\nHey.\nWait", Rect()), skipDebounce = false)
+            runCurrent()
+        }
+        assertEquals(1, fastCalls.get())
+
+        // Sau >= 2s backoff và có mạng lại -> thử lại thành công
+        failOffline = false
+        advanceTimeBy(1_600L)
+        coordinator.handleCaptionData(CaptionData("Ok.\nHey.\nWait now", Rect()), skipDebounce = false)
+        advanceTimeBy(200L)
+        runCurrent()
+        assertEquals(2, fastCalls.get())
+        assertEquals("Được. ML:Hey.", pipeline.subtitle.value.translatedText)
+
+        pipeline.close()
+    }
 }

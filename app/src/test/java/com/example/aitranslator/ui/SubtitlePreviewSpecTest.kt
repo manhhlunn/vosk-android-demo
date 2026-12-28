@@ -3,6 +3,7 @@ package com.example.aitranslator.ui
 import com.example.aitranslator.settings.AiProviderMode
 import com.example.aitranslator.settings.SubtitleDisplayMode
 import com.example.aitranslator.settings.SubtitleSettings
+import com.example.aitranslator.settings.TranslationMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -119,5 +120,83 @@ class SubtitlePreviewSpecTest {
                 hasReadyLocalModel = true
             )
         )
+    }
+
+    @Test
+    fun `isAiAvailableForDisplayMode handles LIVE_TRANSLATE and 32-bit local fallback`() {
+        // LIVE_TRANSLATE uses Gemini Live directly even when aiRefineEnabled=false or GOOGLE_HTTP
+        assertTrue(
+            isAiAvailableForDisplayMode(
+                SubtitleSettings(
+                    lastMode = TranslationMode.LIVE_TRANSLATE.code,
+                    aiRefineEnabled = false,
+                    aiProviderModeCode = AiProviderMode.GOOGLE_HTTP.code,
+                    geminiApiKey = "k1",
+                    geminiApiKeys = listOf("k1")
+                ),
+                hasReadyLocalModel = false,
+                is64Bit = false
+            )
+        )
+        assertFalse(
+            isAiAvailableForDisplayMode(
+                SubtitleSettings(
+                    lastMode = TranslationMode.LIVE_TRANSLATE.code,
+                    aiRefineEnabled = true,
+                    aiProviderModeCode = AiProviderMode.LOCAL_ONLY.code,
+                    geminiApiKey = "",
+                    geminiApiKeys = emptyList()
+                ),
+                hasReadyLocalModel = true,
+                is64Bit = true
+            )
+        )
+
+        // LOCAL_ONLY and AUTO local fallback require 64-bit
+        assertFalse(
+            isAiAvailableForDisplayMode(
+                SubtitleSettings(
+                    aiRefineEnabled = true,
+                    aiProviderModeCode = AiProviderMode.LOCAL_ONLY.code,
+                    geminiApiKey = "",
+                    geminiApiKeys = emptyList()
+                ),
+                hasReadyLocalModel = true,
+                is64Bit = false
+            )
+        )
+        assertFalse(
+            isAiAvailableForDisplayMode(
+                SubtitleSettings(
+                    aiRefineEnabled = true,
+                    aiProviderModeCode = AiProviderMode.AUTO.code,
+                    geminiApiKey = "",
+                    geminiApiKeys = emptyList()
+                ),
+                hasReadyLocalModel = true,
+                is64Bit = false
+            )
+        )
+        assertTrue(
+            isAiAvailableForDisplayMode(
+                SubtitleSettings(
+                    aiRefineEnabled = true,
+                    aiProviderModeCode = AiProviderMode.AUTO.code,
+                    geminiApiKey = "k1",
+                    geminiApiKeys = listOf("k1")
+                ),
+                hasReadyLocalModel = true,
+                is64Bit = false
+            )
+        )
+    }
+
+    @Test
+    fun `formatBytesSize formats zero, sub-1MB, MB, and GB cleanly`() {
+        assertEquals("0 MB", formatBytesSize(0L))
+        assertEquals("0 MB", formatBytesSize(-128L))
+        assertEquals("1 MB", formatBytesSize(512L))
+        assertEquals("250 MB", formatBytesSize(250L * 1024L * 1024L))
+        assertEquals("1.50 GB", formatBytesSize(1536L * 1024L * 1024L))
     }
 }

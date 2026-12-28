@@ -256,26 +256,14 @@ class GeminiRefiner internal constructor(
                 val m = GEMINI_LINE_REGEX.find(rawLine.trim()) ?: continue
                 val id = m.groupValues[1].toIntOrNull() ?: continue
                 val target = targetMap[id] ?: continue
-                var translated = m.groupValues[2].trim()
-                if (translated.startsWith("\"") && translated.endsWith("\"") && translated.length > 2) {
-                    translated = translated.substring(1, translated.length - 1).trim()
-                }
-                if (!target.sourceText.trimStart().startsWith("-") && translated.startsWith("- ")) {
-                    translated = translated.removePrefix("- ").trim()
-                }
-                val polished = if (sourceLanguage == SourceLanguage.ENGLISH) {
-                    TechGlossary.postprocessTranslation(
-                        source = target.sourceText,
-                        translated = translated,
-                        includeTechRules = includeTechRules,
-                        genre = movieGenre
-                    )
-                } else {
-                    translated
-                }
-                if (GoogleHttpTranslator.isValidVietnamese(target.sourceText, polished)) {
-                    out[id] = polished
-                }
+                val cleaned = LocalLlmOutputParser.cleanCandidateText(
+                    rawCandidate = m.groupValues[2],
+                    target = target,
+                    sourceLanguage = sourceLanguage,
+                    includeTechRules = includeTechRules,
+                    movieGenre = movieGenre
+                ) ?: continue
+                out[id] = cleaned
             }
             return out
         }
@@ -378,17 +366,18 @@ class GeminiRefiner internal constructor(
         val models = candidateModelsFor(settings.geminiModel)
         if (keys.isEmpty() || models.isEmpty()) return 0L
 
-        var minPairCooldown = Long.MAX_VALUE
-        for (modelId in models) {
-            for (key in keys) {
-                val fp = SettingsRepository.keyFingerprint(key)
-                val wait = (cooldownUntilFor(fp, modelId) - now).coerceAtLeast(0L)
-                if (wait < minPairCooldown) minPairCooldown = wait
-                if (minPairCooldown == 0L) break
+        var minRateLimitCooldown = Long.MAX_VALUE
+        for (key in keys) {
+            val fp = SettingsRepository.keyFingerprint(key)
+            // Bỏ qua key đang lỗi xác thực (401/403/API_KEY_INVALID) để batcher fallback ngay thay vì chờ 5 phút
+            if ((keyAuthCooldownUntil[fp] ?: 0L) > now) continue
+            for (modelId in models) {
+                val wait = ((keyModelCooldownUntil["$fp|$modelId"] ?: 0L) - now).coerceAtLeast(0L)
+                if (wait < minRateLimitCooldown) minRateLimitCooldown = wait
+                if (minRateLimitCooldown == 0L) return 0L
             }
-            if (minPairCooldown == 0L) break
         }
-        return if (minPairCooldown == Long.MAX_VALUE) 0L else minPairCooldown
+        return if (minRateLimitCooldown == Long.MAX_VALUE) 0L else minRateLimitCooldown
     }
 
     private suspend fun executeGenerateContent(
@@ -539,7 +528,16 @@ class GeminiRefiner internal constructor(
                 candidateModels.any { modelId -> cooldownUntilFor(fp, modelId) <= now }
             }
             if (ready.isEmpty()) {
-                return@withContext AiRefineResult.RateLimited
+                val hasRateLimitedKey = allKeys.any { key ->
+                    val fp = SettingsRepository.keyFingerprint(key)
+                    (keyAuthCooldownUntil[fp] ?: 0L) <= now &&
+                        candidateModels.any { modelId -> (keyModelCooldownUntil["$fp|$modelId"] ?: 0L) > now }
+                }
+                return@withContext if (hasRateLimitedKey) {
+                    AiRefineResult.RateLimited
+                } else {
+                    AiRefineResult.Skipped
+                }
             }
             if (ready.size > 1) {
                 val start = (keyRotationCursor.getAndIncrement() and Int.MAX_VALUE) % ready.size

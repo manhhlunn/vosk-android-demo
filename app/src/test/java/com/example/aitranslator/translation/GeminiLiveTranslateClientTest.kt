@@ -308,7 +308,7 @@ class GeminiLiveTranslateClientTest {
     }
 
     @Test
-    fun `auth error on sole key reports invalid key error and retryIfInError recovers after new key added`() {
+    fun `auth error on sole key reports invalid key error and fresh session uses newly added key`() {
         SettingsRepository.resetForTest(
             SubtitleSettings(
                 geminiApiKey = "AIzaInvalidKey0001",
@@ -342,14 +342,15 @@ class GeminiLiveTranslateClientTest {
         assertTrue("Expected auth error message, got: $msg", msg.contains("không hợp lệ"))
         assertFalse("Should not report quota message for auth error", msg.contains("Hết hạn mức"))
 
-        // Adding a new valid key & calling retryIfInError immediately connects with the new key
+        // Stopping, adding a new valid key, and starting again connects with the new key
+        client.stop()
         SettingsRepository.update(persist = false) {
             it.copy(
                 geminiApiKey = "AIzaFreshValid0002",
                 geminiApiKeys = listOf("AIzaInvalidKey0001", "AIzaFreshValid0002")
             )
         }
-        client.retryIfInError()
+        client.start()
         assertEquals(2, sockets.size)
         assertEquals("AIzaFreshValid0002", sockets[1].apiKey)
 
@@ -438,40 +439,6 @@ class GeminiLiveTranslateClientTest {
     }
 
     @Test
-    fun `restartSessionForConfigChange reopens socket with updated movieGenre`() {
-        val dispatcher = StandardTestDispatcher()
-        val testScope = TestScope(dispatcher)
-        val sockets = mutableListOf<FakeSocket>()
-
-        val client = GeminiLiveTranslateClient(
-            scope = testScope,
-            onSubtitleUpdate = { _, _ -> },
-            socketFactory = { _, key, callbacks ->
-                FakeSocket(key, callbacks).also {
-                    sockets.add(it)
-                    callbacks.onOpen(it)
-                }
-            }
-        )
-
-        client.start()
-        sockets[0].callbacks.onMessage("""{"setupComplete":{}}""")
-        assertTrue(sockets[0].sentMessages[0].contains("Action/crime"))
-
-        SettingsRepository.update(persist = false) {
-            it.copy(movieGenreCode = MovieGenre.ANIME.code)
-        }
-        client.restartSessionForConfigChange()
-
-        assertEquals(2, sockets.size)
-        assertEquals(1000, sockets[0].closedCode)
-        assertTrue(sockets[1].sentMessages[0].contains("anime"))
-
-        client.close()
-        testScope.runCurrent()
-    }
-
-    @Test
     fun `async open lifecycle sends setup when onOpen arrives later and ignores late onOpen after stop`() {
         val dispatcher = StandardTestDispatcher()
         val testScope = TestScope(dispatcher)
@@ -497,7 +464,8 @@ class GeminiLiveTranslateClientTest {
         assertTrue(sockets[0].sentMessages[0].contains("gemini-4-live-translate"))
 
         // Stop before a second socket opens -> late onOpen must be ignored
-        client.restartSessionForConfigChange()
+        client.stop()
+        client.start()
         assertEquals(2, sockets.size)
         client.stop()
         assertEquals(1000, sockets[1].closedCode)
@@ -624,8 +592,9 @@ class GeminiLiveTranslateClientTest {
         testScope.runCurrent()
         assertEquals(1, sockets.size)
 
-        // Retry and hit pre-setup 1008 rejection -> terminal Error, not idle-timeout reconnect
-        client.retryIfInError()
+        // Restart and hit pre-setup 1008 rejection -> terminal Error, not idle-timeout reconnect
+        client.stop()
+        client.start()
         assertEquals(2, sockets.size)
         sockets[1].callbacks.onClosed(1008, "Operation is not implemented, or supported, or enabled.")
         assertTrue(client.connectionState.value is LiveTranslateConnectionState.Error)
@@ -677,5 +646,118 @@ class GeminiLiveTranslateClientTest {
 
         client.close()
         testScope.runCurrent()
+    }
+
+    @Test
+    fun `stop and restart clears transcriptAssembler so previous session text never bleeds into new session`() {
+        val dispatcher = StandardTestDispatcher()
+        val testScope = TestScope(dispatcher)
+        val sockets = mutableListOf<FakeSocket>()
+        val emitted = mutableListOf<SubtitleState>()
+
+        val client = GeminiLiveTranslateClient(
+            scope = testScope,
+            onSubtitleUpdate = { state, _ -> emitted.add(state) },
+            socketFactory = { _, key, callbacks ->
+                FakeSocket(key, callbacks).also {
+                    sockets.add(it)
+                    callbacks.onOpen(it)
+                }
+            }
+        )
+
+        client.start()
+        sockets[0].callbacks.onMessage("""{"setupComplete":{}}""")
+        sockets[0].callbacks.onMessage(
+            """{"serverContent":{"outputTranscription":{"text":"Câu từ phiên cũ."},"turnComplete":true}}"""
+        )
+        assertEquals("Câu từ phiên cũ.", emitted.last().translatedText)
+
+        client.stop()
+        client.start()
+        sockets[1].callbacks.onMessage("""{"setupComplete":{}}""")
+        sockets[1].callbacks.onMessage(
+            """{"serverContent":{"outputTranscription":{"text":"Câu phiên mới."},"turnComplete":true}}"""
+        )
+        assertEquals("Câu phiên mới.", emitted.last().translatedText)
+        assertFalse(emitted.last().translatedText.contains("phiên cũ"))
+
+        client.close()
+        testScope.runCurrent()
+    }
+
+    @Test
+    fun `long Google error body past 200 chars still triggers RPD daily cooldown and API_KEY_INVALID detection`() {
+        val padding = "x".repeat(300)
+        val longRpdBody = """{"error":{"code":429,"message":"$padding","details":[{"violations":[{"quotaId":"GenerateRequestsPerDayPerProjectPerModel"}]}]}}"""
+        assertTrue(GeminiQuotaChecker.isDailyRateLimitBody(longRpdBody))
+        assertTrue(GeminiLiveTranslateClient.isRateLimitFailure(429, longRpdBody))
+
+        val longInvalidKeyBody = """{"error":{"code":400,"message":"$padding","details":[{"reason":"API_KEY_INVALID"}]}}"""
+        assertTrue(GeminiLiveTranslateClient.isAuthFailure(400, longInvalidKeyBody))
+    }
+
+    @Test
+    fun `adding a new valid API key while previous keys are in cooldown wakes client on next audio chunk`() {
+        SettingsRepository.resetForTest(
+            SubtitleSettings(
+                geminiApiKey = "AIzaBlockedKey0001",
+                geminiApiKeys = listOf("AIzaBlockedKey0001"),
+                movieGenreCode = MovieGenre.CASUAL.code,
+                movieMode = true
+            )
+        )
+        val dispatcher = StandardTestDispatcher()
+        val testScope = TestScope(dispatcher)
+        var nowMs = 1_000L
+        val sockets = mutableListOf<FakeSocket>()
+
+        val client = GeminiLiveTranslateClient(
+            scope = testScope,
+            onSubtitleUpdate = { _, _ -> },
+            socketFactory = { _, key, callbacks ->
+                FakeSocket(key, callbacks).also {
+                    sockets.add(it)
+                    callbacks.onOpen(it)
+                }
+            },
+            clockMs = { nowMs }
+        )
+
+        client.start()
+        assertEquals(1, sockets.size)
+        sockets[0].callbacks.onFailure(429, "RESOURCE_EXHAUSTED")
+        assertTrue(client.connectionState.value is LiveTranslateConnectionState.Error)
+
+        // Người dùng thêm key mới hợp lệ trong lúc key cũ đang cooldown 120s -> chunk âm thanh kế tiếp phải đánh thức ngay
+        SettingsRepository.update(persist = false) {
+            it.copy(
+                geminiApiKey = "AIzaBrandNewKey002",
+                geminiApiKeys = listOf("AIzaBlockedKey0001", "AIzaBrandNewKey002")
+            )
+        }
+        nowMs += 500L
+        val speechChunk = ShortArray(160) { 600 }
+        client.onAudioChunk(speechChunk, speechChunk.size)
+
+        assertEquals(2, sockets.size)
+        assertEquals("AIzaBrandNewKey002", sockets[1].apiKey)
+        assertTrue(client.connectionState.value is LiveTranslateConnectionState.Connecting)
+
+        client.close()
+        testScope.runCurrent()
+    }
+
+    @Test
+    fun `LiveTranslateTranscriptAssembler hard-caps unpunctuated monologue at whitespace boundary`() {
+        val assembler = LiveTranslateTranscriptAssembler(
+            maxHistoryTurns = 4,
+            autoSplitCharThreshold = 40,
+            hardSplitCharThreshold = 60
+        )
+        val longUnpunctuated = "chúng ta cần nhanh chóng di chuyển ra khỏi khu vực này ngay lập tức trước khi trời tối hẳn"
+        val state = assembler.appendDelta(longUnpunctuated)!!
+        assertTrue("Phải tự cắt thành ít nhất 2 segment dù không có dấu câu", state.segments.size >= 2)
+        assertEquals(longUnpunctuated, state.translatedText)
     }
 }

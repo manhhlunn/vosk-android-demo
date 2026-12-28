@@ -237,4 +237,25 @@ class LocalLlmPromptingAndCatalogTest {
         assertTrue("Vietnamese token estimate should exceed naive length/3, got $viTokens", viTokens > 12)
         assertEquals(16, jaTokens)
     }
+
+    @Test
+    fun `IncrementalIndexedLineParser finish parses multi-line tail buffered after less-than char`() {
+        val targets = listOf(
+            AiTargetItem(0, "Less than five", ""),
+            AiTargetItem(1, "Oh really", "")
+        )
+        val parser = IncrementalIndexedLineParser(
+            targets = targets,
+            sourceLanguage = SourceLanguage.ENGLISH,
+            includeTechRules = false,
+            movieGenre = MovieGenre.CASUAL
+        )
+
+        // "<\n[1]À" dài 6 ký tự (< "<think>".length = 7) nên bị giữ trong thinkScanBuffer tới tận finish()
+        val early = parser.appendDelta("[0] Nhỏ hơn <\n[1]À")
+        assertTrue(early.isEmpty())
+
+        val tail = parser.finish()
+        assertEquals(listOf(0 to "Nhỏ hơn <", 1 to "À"), tail)
+    }
 }

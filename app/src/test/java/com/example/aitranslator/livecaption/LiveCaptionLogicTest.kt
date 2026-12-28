@@ -267,5 +267,59 @@ class LiveCaptionLogicTest {
             listOf("Ok.", "Wait here.", "Ok.", "Let's go."),
             unrelatedRepeat.map { it.source }
         )
+
+        // 6. [H-9 Scenario 1] tailOverlap == 1 == incoming.size với bản nháp sửa nhẹ không giữ tiền tố -> không nhân đôi câu 1
+        val twoEntry = LiveCaptionCoordinator.mergeIntoRollingHistory(
+            existing = emptyList(),
+            incomingSources = listOf("Hello.", "I am fine.")
+        )
+        val revisedDraftHybrid = LiveCaptionCoordinator.mergeIntoRollingHistory(
+            existing = twoEntry,
+            incomingSources = listOf("Hello."),
+            activeDraftSource = "I was fine thank you",
+            popReopenedLast = true
+        )
+        assertEquals(listOf("Hello."), revisedDraftHybrid.map { it.source })
+
+        val revisedDraftAiOnly = LiveCaptionCoordinator.mergeIntoRollingHistory(
+            existing = twoEntry,
+            incomingSources = listOf("Hello."),
+            activeDraftSource = "I was fine thank you",
+            popReopenedLast = false
+        )
+        assertEquals(listOf("Hello.", "I am fine."), revisedDraftAiOnly.map { it.source })
+
+        // 7. [H-9 Scenario 2] Lịch sử 1 câu bị ASR sửa lại không giữ tiền tố -> thay tại chỗ thay vì nhân đôi
+        val singleEntry = listOf(LiveCaptionCoordinator.RollingEntry("We went to the store.", "we went to the store"))
+        val singleRevised = LiveCaptionCoordinator.mergeIntoRollingHistory(
+            existing = singleEntry,
+            incomingSources = listOf("We went to the door.", "Let's go.")
+        )
+        assertEquals(
+            listOf("We went to the door.", "Let's go."),
+            singleRevised.map { it.source }
+        )
+    }
+
+    @Test
+    fun `cleanCollectedLines preserves legitimate repeated dialogue while deduplicating duplicate nodes`() {
+        assertEquals(
+            "No! Wait. No!",
+            LiveCaptionAccessibilityService.cleanCollectedLines(listOf("No!\nWait.\nNo!"))
+        )
+        assertEquals(
+            "Hello. World.",
+            LiveCaptionAccessibilityService.cleanCollectedLines(listOf("Hello.\nWorld.", "Hello.\nWorld."))
+        )
+    }
+
+    @Test
+    fun `extractSmartChunk protects extended abbreviations and splits en-dash and em-dash dialogue`() {
+        val full = "In the U.S. at 8 a.m. or 5 p.m., e.g. tools, i.e. hammers, etc. work fine. – Are you ready? — Yes, let's go."
+        val chunk = LiveCaptionAccessibilityService.extractSmartChunk(full, maxSentences = 5)
+        assertEquals(
+            "In the U.S. at 8 a.m. or 5 p.m., e.g. tools, i.e. hammers, etc. work fine.\n– Are you ready?\n— Yes, let's go.",
+            chunk
+        )
     }
 }

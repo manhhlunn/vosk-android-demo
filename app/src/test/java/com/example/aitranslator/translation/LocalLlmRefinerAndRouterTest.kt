@@ -6,7 +6,12 @@ import com.example.aitranslator.settings.MovieGenre
 import com.example.aitranslator.settings.SettingsRepository
 import com.example.aitranslator.settings.SourceLanguage
 import com.example.aitranslator.settings.SubtitleSettings
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import org.junit.After
@@ -803,5 +808,70 @@ class LocalLlmRefinerAndRouterTest {
         assertTrue(localCfg.countActiveDraftTowardsWords)
 
         router.close()
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `AiRefinerRouter restores activeBackend from LOCAL_LOADING when warmUp or refineDialogueBatch is cancelled`() = runTest {
+        SettingsRepository.resetForTest(
+            SubtitleSettings(
+                aiRefineEnabled = true,
+                aiProviderModeCode = AiProviderMode.LOCAL_ONLY.code
+            ),
+            quotaDate = "2026-12-28"
+        )
+        val loadStarted = CompletableDeferred<Unit>()
+        val hangingAdapter = FakeLocalLlmEngineAdapter(
+            loadAction = { _, _ ->
+                loadStarted.complete(Unit)
+                awaitCancellation()
+            }
+        )
+        val local = LocalLlmRefiner(
+            engineAdapter = hangingAdapter,
+            activeModelPathProvider = { "/mock/gemma-4-E2B-it.litertlm" }
+        )
+        val gemini = GeminiRefiner(executeHttpOverride = { _, _, _ -> GeminiHttpResponse(200, "{}", null) })
+        val router = AiRefinerRouter(geminiRefiner = gemini, localRefiner = local)
+
+        val warmUpJob = launch { router.warmUpLocalIfNeeded() }
+        runCurrent()
+        assertTrue(loadStarted.isCompleted)
+        assertEquals(ActiveAiBackend.LOCAL_LOADING, router.activeBackend.value)
+
+        warmUpJob.cancel()
+        runCurrent()
+        assertEquals(ActiveAiBackend.NONE, router.activeBackend.value)
+
+        // Kiểm tra tương tự với refineDialogueBatch bị hủy giữa chừng trong runLocal()
+        val refineLoadStarted = CompletableDeferred<Unit>()
+        val hangingAdapter2 = FakeLocalLlmEngineAdapter(
+            loadAction = { _, _ ->
+                refineLoadStarted.complete(Unit)
+                awaitCancellation()
+            }
+        )
+        val local2 = LocalLlmRefiner(
+            engineAdapter = hangingAdapter2,
+            activeModelPathProvider = { "/mock/gemma-4-E2B-it.litertlm" }
+        )
+        val router2 = AiRefinerRouter(geminiRefiner = gemini, localRefiner = local2)
+        val refineJob = launch {
+            router2.refineDialogueBatch(
+                context = emptyList(),
+                targets = listOf(AiTargetItem(0, "Watch out!", "")),
+                sourceLanguage = SourceLanguage.ENGLISH
+            )
+        }
+        runCurrent()
+        assertTrue(refineLoadStarted.isCompleted)
+        assertEquals(ActiveAiBackend.LOCAL_LOADING, router2.activeBackend.value)
+
+        refineJob.cancel()
+        runCurrent()
+        assertEquals(ActiveAiBackend.NONE, router2.activeBackend.value)
+
+        router.close()
+        router2.close()
     }
 }
