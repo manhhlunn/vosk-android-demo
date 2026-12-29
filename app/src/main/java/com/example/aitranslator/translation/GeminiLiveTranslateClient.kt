@@ -103,10 +103,9 @@ internal class LiveTranslateTranscriptAssembler(
     fun commitTurn(): SubtitleState? {
         val finished = currentTurn.toString().trim()
         currentTurn.clear()
-        if (finished.isNotEmpty()) {
-            pushCompletedLocked(finished)
-        }
-        return if (completedTurns.isEmpty()) null else buildStateLocked()
+        if (finished.isEmpty()) return null
+        pushCompletedLocked(finished)
+        return buildStateLocked()
     }
 
     @Synchronized

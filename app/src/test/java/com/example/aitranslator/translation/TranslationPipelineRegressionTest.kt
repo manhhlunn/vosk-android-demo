@@ -38,6 +38,189 @@ class TranslationPipelineRegressionTest {
     @After
     fun reset() = SettingsRepository.resetForTest()
 
+    @Test
+    fun `lines arriving during a long 429 cooldown use HTTP and resume AI after cooldown`() = runTest {
+        SettingsRepository.update(persist = false) {
+            it.copy(aiRefineEnabled = true, aiProviderModeCode = AiProviderMode.GEMINI_ONLY.code,
+                subtitleDisplayModeCode = SubtitleDisplayMode.AI_ONLY.code)
+        }
+        val http = mutableListOf<String>()
+        var aiCalls = 0
+        var cooldown = 0L
+        val pipeline = TranslationPipeline(
+            scope = backgroundScope,
+            fastTranslateOverride = { _, _ -> error("Unexpected draft") },
+            isAiRefineAvailableOverride = { true },
+            accurateBatchOverride = { lines, _ ->
+                http.addAll(lines)
+                mapOf(0 to "Bản dịch dự phòng.")
+            },
+            cooldownRemainingOverride = { cooldown },
+            refineBatchOverride = { _, _, _ ->
+                if (++aiCalls == 1) {
+                    cooldown = 120_000L
+                    AiRefineResult.RateLimited
+                } else AiRefineResult.Success(mapOf(0 to "Đã trở lại."))
+            }
+        )
+        pipeline.submitInput(TranslationInput.AudioFinal("Where are you going?"))
+        advanceTimeBy(2_000)
+        pipeline.submitInput(TranslationInput.AudioFinal("Come back here!"))
+        advanceTimeBy(2_000)
+        assertEquals(1, aiCalls)
+        assertEquals(listOf("Where are you going?", "Come back here!"), http)
+        cooldown = 0L
+        pipeline.submitInput(TranslationInput.AudioFinal("I am back."))
+        advanceTimeBy(2_000)
+        assertEquals(2, aiCalls)
+        assertTrue(pipeline.subtitle.value.translatedText.endsWith("Đã trở lại."))
+        pipeline.close()
+    }
+
+    @Test
+    fun `batch HTTP fallback for a repeated line never overwrites its earlier AI translation`() = runTest {
+        SettingsRepository.update(persist = false) {
+            it.copy(aiRefineEnabled = true, aiProviderModeCode = AiProviderMode.GEMINI_ONLY.code,
+                subtitleDisplayModeCode = SubtitleDisplayMode.AI_ONLY.code)
+        }
+        var calls = 0
+        val pipeline = TranslationPipeline(
+            scope = backgroundScope,
+            fastTranslateOverride = { _, _ -> null },
+            isAiRefineAvailableOverride = { true },
+            accurateBatchOverride = { _, _ -> mapOf(0 to "Cậu đi đâu!") },
+            cooldownRemainingOverride = { 0L },
+            refineBatchOverride = { _, _, _ ->
+                if (++calls == 1) AiRefineResult.Success(mapOf(0 to "Bạn đi đâu?"))
+                else AiRefineResult.Skipped
+            }
+        )
+        pipeline.submitInput(TranslationInput.AudioFinal("Where are you going?"))
+        advanceTimeBy(2_000)
+        pipeline.submitInput(TranslationInput.AudioFinal("Where are you going!"))
+        advanceTimeBy(2_000)
+        assertEquals("Bạn đi đâu? Cậu đi đâu!", pipeline.subtitle.value.translatedText)
+        pipeline.close()
+    }
+
+    @Test
+    fun `late HTTP results upgrade only their own occurrence even with equal cache keys`() = runTest {
+        val pipeline = TranslationPipeline(
+            scope = backgroundScope,
+            fastTranslateOverride = { _, _ -> "Bản nháp" },
+            accurateTranslateOverride = { text, _ ->
+                if (text.endsWith("?")) {
+                    delay(1_000)
+                    "Thật sao?"
+                } else {
+                    delay(100)
+                    "Thật đấy!"
+                }
+            }
+        )
+        pipeline.submitInput(TranslationInput.AudioFinal("Really?"))
+        advanceTimeBy(50)
+        pipeline.submitInput(TranslationInput.AudioFinal("Really!"))
+        advanceTimeBy(200)
+        assertEquals("Bản nháp Thật đấy!", pipeline.subtitle.value.translatedText)
+        advanceTimeBy(1_000)
+        assertEquals("Thật sao? Thật đấy!", pipeline.subtitle.value.translatedText)
+        pipeline.close()
+    }
+
+    @Test
+    fun `filtered final drops draft fallback and restores silence expiry for previous sentence`() = runTest {
+        val pipeline = TranslationPipeline(
+            scope = backgroundScope,
+            fastTranslateOverride = { text, _ ->
+                when (text) {
+                    "Come here." -> "Lại đây."
+                    "I was at work" -> "Tôi ở chỗ làm"
+                    else -> null
+                }
+            },
+            accurateTranslateOverride = { _, _ -> null }
+        )
+        pipeline.submitInput(TranslationInput.AudioFinal("Come here."))
+        runCurrent()
+        pipeline.submitInput(TranslationInput.AudioDraft("I was at work"))
+        advanceTimeBy(200)
+        assertTrue(pipeline.subtitle.value.isDraft)
+        pipeline.submitInput(TranslationInput.AudioFinal("then"))
+        assertEquals("Lại đây. Tôi ở chỗ làm", pipeline.subtitle.value.translatedText)
+        advanceTimeBy(9_000)
+        assertEquals("", pipeline.subtitle.value.translatedText)
+        assertFalse(pipeline.subtitle.value.isDraft)
+        pipeline.submitInput(TranslationInput.AudioFinal("Please leave now."))
+        runCurrent()
+        assertEquals("", pipeline.subtitle.value.translatedText)
+        pipeline.close()
+    }
+
+    @Test
+    fun `empty final cancels unfinished draft even outside movie mode`() = runTest {
+        SettingsRepository.update(persist = false) { it.copy(movieMode = false) }
+        val pipeline = TranslationPipeline(
+            scope = backgroundScope,
+            fastTranslateOverride = { _, _ ->
+                delay(500)
+                "Câu cũ"
+            }
+        )
+        pipeline.submitInput(TranslationInput.AudioDraft("I was at work"))
+        advanceTimeBy(200)
+        pipeline.submitInput(TranslationInput.AudioFinal(""))
+        advanceTimeBy(1_000)
+        assertEquals("", pipeline.subtitle.value.translatedText)
+        pipeline.close()
+    }
+
+    @Test
+    fun `late Live Caption AI gets a full reading interval after initial silence`() = runTest {
+        useLocal(TranslationMode.LIVE_CAPTION, aiOnly = true)
+        val pipeline = TranslationPipeline(
+            scope = backgroundScope,
+            fastTranslateOverride = { _, _ -> error("Unexpected draft") },
+            isAiRefineAvailableOverride = { true },
+            refineBatchOverride = { _, _, _ ->
+                delay(13_000)
+                AiRefineResult.Success(mapOf(0 to "Bạn đi đâu?"))
+            }
+        )
+        val coordinator = LiveCaptionCoordinator(backgroundScope, pipeline, { true }, {})
+        coordinator.handleCaptionData(CaptionData("Where did you go?", Rect()), skipDebounce = true)
+        advanceTimeBy(12_500)
+        assertEquals("", pipeline.subtitle.value.translatedText)
+        advanceTimeBy(3_500)
+        assertEquals("Bạn đi đâu?", pipeline.subtitle.value.translatedText)
+        advanceTimeBy(8_000)
+        assertEquals("Bạn đi đâu?", pipeline.subtitle.value.translatedText)
+        advanceTimeBy(4_000)
+        assertEquals("", pipeline.subtitle.value.translatedText)
+        pipeline.close()
+    }
+
+    @Test
+    fun `explicitly hiding Live Caption discards pending AI after silence`() = runTest {
+        useLocal(TranslationMode.LIVE_CAPTION, aiOnly = true)
+        val pipeline = TranslationPipeline(
+            scope = backgroundScope,
+            fastTranslateOverride = { _, _ -> null },
+            isAiRefineAvailableOverride = { true },
+            refineBatchOverride = { _, _, _ ->
+                delay(13_000)
+                AiRefineResult.Success(mapOf(0 to "Bạn đi đâu?"))
+            }
+        )
+        val coordinator = LiveCaptionCoordinator(backgroundScope, pipeline, { true }, {})
+        coordinator.handleCaptionData(CaptionData("Where did you go?", Rect()), skipDebounce = true)
+        advanceTimeBy(12_500)
+        coordinator.handleCaptionData(CaptionData("", Rect(), isVisible = false))
+        advanceTimeBy(4_000)
+        assertEquals("", pipeline.subtitle.value.translatedText)
+        pipeline.close()
+    }
+
     private fun useLocal(mode: TranslationMode, aiOnly: Boolean = false) {
         SettingsRepository.update(persist = false) {
             it.copy(

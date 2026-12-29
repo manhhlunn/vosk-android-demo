@@ -24,6 +24,7 @@ internal sealed class OcrFilterAction {
 
 internal class OcrTextFilter(private val blankFramesToClear: Int = 2) {
     private var lastText: String = ""
+    private var pendingCorrection: String? = null
     private var consecutiveBlankFrames: Int = 0
     private var hasEmittedText = false
 
@@ -31,6 +32,7 @@ internal class OcrTextFilter(private val blankFramesToClear: Int = 2) {
     fun reset() {
         // Xóa bộ nhớ chống trùng nhưng vẫn cho phép khung trống xóa dòng đã phát.
         lastText = ""
+        pendingCorrection = null
         consecutiveBlankFrames = 0
     }
 
@@ -38,6 +40,8 @@ internal class OcrTextFilter(private val blankFramesToClear: Int = 2) {
     fun onRecognized(rawText: String, usesSpaceSeparatedWords: Boolean): OcrFilterAction {
         val separator = if (usesSpaceSeparatedWords) " " else ""
         val text = rawText.trim().replace("\n", separator).trim()
+        val confirmed = text == pendingCorrection
+        pendingCorrection = null
 
         if (text.isBlank()) {
             consecutiveBlankFrames++
@@ -64,7 +68,7 @@ internal class OcrTextFilter(private val blankFramesToClear: Int = 2) {
         } else {
             false
         }
-        if (prev.isEmpty() || isMeaningfulAppend) {
+        if (prev.isEmpty() || isMeaningfulAppend || confirmed) {
             lastText = text
             return OcrFilterAction.Emit(text)
         }
@@ -83,6 +87,8 @@ internal class OcrTextFilter(private val blankFramesToClear: Int = 2) {
             lastText = text
             OcrFilterAction.Emit(text)
         } else {
+            // Bỏ qua nhiễu một khung, nhưng chấp nhận thay đổi nhỏ lặp lại liên tiếp.
+            pendingCorrection = text
             OcrFilterAction.Ignore
         }
     }
@@ -109,6 +115,27 @@ internal class OcrTextFilter(private val blankFramesToClear: Int = 2) {
     }
 }
 
+// Việc đổi vùng và chuyển kết quả sang pipeline phải có thứ tự xác định.
+internal class OcrRegion {
+    private val filter = OcrTextFilter()
+    private var generation = 0L
+
+    @Synchronized
+    fun begin(): Long {
+        filter.reset()
+        return ++generation
+    }
+
+    @Synchronized
+    fun isCurrent(region: Long): Boolean = region == generation
+
+    @Synchronized
+    fun deliver(region: Long, text: String, usesSpaces: Boolean, onAction: (OcrFilterAction) -> Unit) {
+        if (region != generation) return
+        onAction(filter.onRecognized(text, usesSpaces))
+    }
+}
+
 class OcrManager(initialLanguage: SourceLanguage = SourceLanguage.ENGLISH) {
     private class ManagedRecognizer(
         val recognizer: TextRecognizer,
@@ -130,8 +157,7 @@ class OcrManager(initialLanguage: SourceLanguage = SourceLanguage.ENGLISH) {
     private var isClosed = false
 
     private val isProcessing = AtomicBoolean(false)
-    private val textFilter = OcrTextFilter(blankFramesToClear = 2)
-    private var regionGeneration = 0L
+    private val regionState = OcrRegion()
 
     private fun createRecognizer(language: SourceLanguage): TextRecognizer {
         return when (language) {
@@ -157,10 +183,7 @@ class OcrManager(initialLanguage: SourceLanguage = SourceLanguage.ENGLISH) {
 
     fun isBusy(): Boolean = isProcessing.get()
 
-    fun beginRegion(): Long = synchronized(recognizerLock) {
-        textFilter.reset()
-        ++regionGeneration
-    }
+    fun beginRegion(): Long = regionState.begin()
 
     /**
      * Nhận bản sao [cropped] độc lập (OcrManager chịu trách nhiệm recycle sau khi ML Kit xong).
@@ -178,7 +201,7 @@ class OcrManager(initialLanguage: SourceLanguage = SourceLanguage.ENGLISH) {
         }
 
         val managed: ManagedRecognizer? = synchronized(recognizerLock) {
-            if (isClosed || region != regionGeneration) {
+            if (isClosed || !regionState.isCurrent(region)) {
                 null
             } else {
                 activeManaged.also { it.inFlight++ }
@@ -194,19 +217,17 @@ class OcrManager(initialLanguage: SourceLanguage = SourceLanguage.ENGLISH) {
             val image = InputImage.fromBitmap(cropped, 0)
             managed.recognizer.process(image)
                 .addOnSuccessListener(listenerExecutor) { visionText ->
-                    val stillValid = synchronized(recognizerLock) {
-                        !isClosed && region == regionGeneration
-                    }
-                    if (!stillValid) return@addOnSuccessListener
-                    when (val action = textFilter.onRecognized(visionText.text, managed.language.usesSpaceSeparatedWords)) {
-                        is OcrFilterAction.Emit -> {
-                            if (BuildConfig.DEBUG) {
-                                Log.d("AITranslator", "OCR Found: ${action.text}")
+                    regionState.deliver(region, visionText.text, managed.language.usesSpaceSeparatedWords) { action ->
+                        when (action) {
+                            is OcrFilterAction.Emit -> {
+                                if (BuildConfig.DEBUG) {
+                                    Log.d("AITranslator", "OCR Found: ${action.text}")
+                                }
+                                onResult(action.text)
                             }
-                            onResult(action.text)
+                            OcrFilterAction.ClearOverlay -> onBlank()
+                            OcrFilterAction.Ignore -> {}
                         }
-                        OcrFilterAction.ClearOverlay -> onBlank()
-                        OcrFilterAction.Ignore -> {}
                     }
                 }
                 .addOnFailureListener(listenerExecutor) { e ->
@@ -234,6 +255,7 @@ class OcrManager(initialLanguage: SourceLanguage = SourceLanguage.ENGLISH) {
         synchronized(recognizerLock) {
             if (isClosed) return
             isClosed = true
+            regionState.begin()
             activeManaged.closeRequested = true
             toCloseNow = if (activeManaged.inFlight == 0) activeManaged.recognizer else null
         }

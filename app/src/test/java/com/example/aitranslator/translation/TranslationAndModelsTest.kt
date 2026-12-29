@@ -355,9 +355,43 @@ class TranslationAndModelsTest {
         assertNull(LocalModelManager.parseContentRangeTotalBytes("bytes */*"))
         assertNull(LocalModelManager.parseContentRangeTotalBytes(null))
 
-        assertTrue(LocalModelManager.isValidResumeContentRange("bytes 500-999/1000", 500L))
-        assertFalse(LocalModelManager.isValidResumeContentRange("bytes 0-999/1000", 500L))
-        assertFalse(LocalModelManager.isValidResumeContentRange("bytes 5000-5999/6000", 500L))
-        assertFalse(LocalModelManager.isValidResumeContentRange(null, 500L))
+        assertTrue(LocalModelManager.parseDownloadRange("bytes 500-999/1000", 500L, 500L) != null)
+        assertNull(LocalModelManager.parseDownloadRange("bytes 0-999/1000", 500L, -1L))
+        assertNull(LocalModelManager.parseDownloadRange("bytes 5000-5999/6000", 500L, -1L))
+        assertNull(LocalModelManager.parseDownloadRange(null, 500L, -1L))
+    }
+
+    @Test
+    fun `bounded partial response only completes after final range and exact file length`() {
+        val mb = 1024L * 1024L
+        val middle = requireNotNull(LocalModelManager.parseDownloadRange(
+            "bytes 10485760-20971519/104857600", 10 * mb, 10 * mb
+        ))
+        assertEquals(100 * mb, middle.totalBytes)
+        assertEquals(20 * mb, middle.endExclusive)
+        assertFalse(middle.isComplete(20 * mb))
+        val end = requireNotNull(LocalModelManager.parseDownloadRange(
+            "bytes 20971520-104857599/104857600", middle.endExclusive, -1L
+        ))
+        assertFalse(end.isComplete(99 * mb))
+        assertFalse(end.isComplete(101 * mb))
+        assertTrue(end.isComplete(100 * mb))
+    }
+
+    @Test
+    fun `a small fragment previously renamed as a preset cannot block a fresh download`() {
+        val mb = 1024L * 1024L
+        assertFalse(LocalModelManager.plausiblePresetSize(20 * mb, 100 * mb))
+        assertTrue(LocalModelManager.plausiblePresetSize(99 * mb, 100 * mb))
+        assertTrue(LocalModelManager.plausiblePresetSize(100 * mb, 100 * mb))
+    }
+
+    @Test
+    fun `invalid range endpoints or mismatched content length cannot be appended`() {
+        for (value in listOf("500-499/1000", "500-1000/1000", "500-999/*", "500-xyz/1000", "*/1000")) {
+            assertNull(LocalModelManager.parseDownloadRange("bytes $value", 500L, -1L))
+        }
+        assertNull(LocalModelManager.parseDownloadRange("bytes 500-999/1000", 500L, 400L))
+        assertTrue(LocalModelManager.parseDownloadRange("bytes 0-499/1000", 0L, 500L) != null)
     }
 }

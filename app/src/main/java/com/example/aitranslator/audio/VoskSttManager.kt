@@ -171,8 +171,9 @@ class VoskSttManager(context: Context) {
                 if (isFinal) {
                     val raw = rec.result
                     val result = extractText(raw)
+                    val hadPartial = lastEmittedPartial.isNotBlank()
                     lastEmittedPartial = ""
-                    if (result.isNotBlank()) {
+                    if (result.isNotBlank() || hadPartial) {
                         if (BuildConfig.DEBUG) {
                             Log.d("AITranslator", "Vosk Final: $result (raw: $raw)")
                         }
@@ -220,13 +221,14 @@ class VoskSttManager(context: Context) {
             nativeExecutor.execute {
             synchronized(nativeLock) {
                 if (activeGeneration >= stopGeneration) return@synchronized
+                val hadPartial = lastEmittedPartial.isNotBlank()
                 lastEmittedPartial = ""
                 recognizer?.let { rec ->
                     try {
                         if (emitFinal) {
                             val raw = rec.finalResult
                             val finalRes = extractText(raw)
-                            if (finalRes.isNotBlank()) {
+                            if (finalRes.isNotBlank() || hadPartial) {
                                 if (BuildConfig.DEBUG) {
                                     Log.d("AITranslator", "Vosk Last Final: $finalRes (raw: $raw)")
                                 }

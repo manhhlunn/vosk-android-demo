@@ -55,7 +55,7 @@ class LocalModelManager internal constructor(context: Context) {
         private const val MIN_VALID_MODEL_BYTES = 10L * 1024L * 1024L
         private const val PROGRESS_EMIT_INTERVAL_MS = 150L
         private val UNSAFE_NAME_CHARS = Regex("[^A-Za-z0-9._-]")
-        private val CONTENT_RANGE_TOTAL_REGEX = Regex("^bytes\\s+(?:\\d+-\\d+|\\*)/(\\d+)$", RegexOption.IGNORE_CASE)
+        private val CONTENT_RANGE_REGEX = Regex("""bytes\s+(?:(\d+)-(\d+)|\*)/(\d+)""", RegexOption.IGNORE_CASE)
 
         @Volatile
         private var instance: LocalModelManager? = null
@@ -67,14 +67,27 @@ class LocalModelManager internal constructor(context: Context) {
 
         internal fun parseContentRangeTotalBytes(contentRange: String?): Long? {
             val trimmed = contentRange?.trim().orEmpty()
-            val match = CONTENT_RANGE_TOTAL_REGEX.matchEntire(trimmed) ?: return null
-            return match.groupValues[1].toLongOrNull()
+            val match = CONTENT_RANGE_REGEX.matchEntire(trimmed) ?: return null
+            return match.groupValues[3].toLongOrNull()
         }
 
-        internal fun isValidResumeContentRange(contentRange: String?, expectedStart: Long): Boolean {
-            if (expectedStart <= 0L) return false
-            val trimmed = contentRange?.trim()?.lowercase(Locale.ROOT) ?: return false
-            return trimmed.startsWith("bytes $expectedStart-")
+        internal data class DownloadRange(val endExclusive: Long, val totalBytes: Long) {
+            fun isComplete(fileLength: Long): Boolean = endExclusive == totalBytes && fileLength == totalBytes
+        }
+
+        // Dung lượng catalog chỉ là ước tính. Dùng cùng ngưỡng cho cả file cũ và file mới
+        // để một phần nhỏ đã bị đổi tên nhầm trước đây không chặn việc tải lại.
+        internal fun plausiblePresetSize(length: Long, expectedSizeBytes: Long): Boolean =
+            length >= MIN_VALID_MODEL_BYTES && length >= expectedSizeBytes * 9L / 10L
+
+        internal fun parseDownloadRange(contentRange: String?, expectedStart: Long, contentLength: Long): DownloadRange? {
+            val match = CONTENT_RANGE_REGEX.matchEntire(contentRange?.trim().orEmpty()) ?: return null
+            val start = match.groupValues[1].toLongOrNull() ?: return null
+            val end = match.groupValues[2].toLongOrNull() ?: return null
+            val total = match.groupValues[3].toLongOrNull() ?: return null
+            if (start != expectedStart || end < start || end >= total) return null
+            if (contentLength >= 0 && contentLength != end - start + 1) return null
+            return DownloadRange(end + 1, total)
         }
 
         internal fun sanitizeImportedFileName(rawName: String?): String? {
@@ -120,7 +133,7 @@ class LocalModelManager internal constructor(context: Context) {
 
     fun isPresetDownloaded(preset: LocalLlmModelPreset): Boolean {
         val file = presetFile(preset)
-        return file.isFile && file.length() >= MIN_VALID_MODEL_BYTES
+        return file.isFile && plausiblePresetSize(file.length(), preset.expectedSizeBytes)
     }
 
     fun installedSizeBytes(preset: LocalLlmModelPreset): Long {
@@ -150,8 +163,7 @@ class LocalModelManager internal constructor(context: Context) {
             return if (customFile.isFile && customFile.length() >= MIN_VALID_MODEL_BYTES) customFile else null
         }
         val preset = LocalLlmModelCatalog.findById(settings.localLlmModelId) ?: return null
-        val file = presetFile(preset)
-        return if (file.isFile && file.length() >= MIN_VALID_MODEL_BYTES) file else null
+        return if (isPresetDownloaded(preset)) presetFile(preset) else null
     }
 
     fun resolveActiveModelLabel(settings: SubtitleSettings): String {
@@ -220,9 +232,10 @@ class LocalModelManager internal constructor(context: Context) {
             val partFile = File(modelsDir, "${preset.fileName}.part")
             val metaFile = File(modelsDir, "${preset.fileName}.part.meta")
 
-            var attempt = 0
-            while (attempt < 2) {
-                attempt++
+            var restarted = false
+            var result: Result<File>? = null
+            while (result == null) {
+                currentCoroutineContext().ensureActive()
                 val existingBytes = if (partFile.isFile) partFile.length().coerceAtLeast(0L) else 0L
 
                 val availableBytes = availableStorageBytes()
@@ -254,12 +267,11 @@ class LocalModelManager internal constructor(context: Context) {
                     totalBytes = preset.expectedSizeBytes
                 )
 
-                var shouldRestartFromZero = false
                 try {
-                    val attemptResult: Result<File>? = call.execute().use { response ->
+                    result = call.execute().use { response ->
                         if (response.code == 416) {
                             val serverTotal = parseContentRangeTotalBytes(response.header("Content-Range"))
-                            if (serverTotal != null && existingBytes == serverTotal && serverTotal >= MIN_VALID_MODEL_BYTES) {
+                            if (serverTotal == existingBytes && plausiblePresetSize(existingBytes, preset.expectedSizeBytes)) {
                                 promotePartToTarget(partFile, targetFile)
                                 metaFile.delete()
                                 _downloadState.value = LocalModelDownloadState.Idle
@@ -277,13 +289,16 @@ class LocalModelManager internal constructor(context: Context) {
                             return@use Result.failure(IllegalStateException(msg))
                         }
 
-                        val isResuming = response.code == 206 && existingBytes > 0L
-                        if (isResuming && !isValidResumeContentRange(response.header("Content-Range"), existingBytes)) {
+                        val contentLength = response.body.contentLength()
+                        val range = if (response.code == 206) {
+                            parseDownloadRange(response.header("Content-Range"), existingBytes, contentLength)
+                        } else null
+                        if (response.code == 206 && range == null) {
                             Log.w(TAG, "Range resume mismatch for ${preset.id}: ${response.header("Content-Range")}")
                             partFile.delete()
                             metaFile.delete()
-                            if (attempt == 1) {
-                                shouldRestartFromZero = true
+                            if (!restarted && existingBytes > 0L) {
+                                restarted = true
                                 return@use null
                             }
                             val msg = "Máy chủ trả về vùng dữ liệu không khớp, hãy thử tải lại."
@@ -293,12 +308,9 @@ class LocalModelManager internal constructor(context: Context) {
 
                         writeMetaValidator(metaFile, response.header("ETag") ?: response.header("Last-Modified"))
 
+                        val isResuming = range != null && existingBytes > 0L
                         val startOffset = if (isResuming) existingBytes else 0L
-                        val contentLength = response.body.contentLength()
-                        val totalBytes = when {
-                            contentLength > 0L -> startOffset + contentLength
-                            else -> preset.expectedSizeBytes
-                        }
+                        val totalBytes = range?.totalBytes ?: contentLength.takeIf { it > 0L } ?: preset.expectedSizeBytes
 
                         val buffer = ByteArray(64 * 1024)
                         var downloaded = startOffset
@@ -310,6 +322,9 @@ class LocalModelManager internal constructor(context: Context) {
                                     currentCoroutineContext().ensureActive()
                                     val read = input.read(buffer)
                                     if (read < 0) break
+                                    if (range != null && read > range.endExclusive - downloaded) {
+                                        throw IllegalStateException("Dữ liệu vượt quá vùng tải của model.")
+                                    }
                                     output.write(buffer, 0, read)
                                     downloaded += read
                                     val now = System.currentTimeMillis()
@@ -326,12 +341,17 @@ class LocalModelManager internal constructor(context: Context) {
                             }
                         }
 
-                        val minAcceptable = if (contentLength > 0L) {
-                            totalBytes
-                        } else {
-                            (preset.expectedSizeBytes * 9L) / 10L
+                        val length = partFile.length()
+                        // HTTP 206 có thể chỉ trả một đoạn giữa file. Tiếp tục từ byte kế tiếp.
+                        if (range != null && length == range.endExclusive && length < range.totalBytes) {
+                            return@use null
                         }
-                        if (partFile.length() < minAcceptable) {
+                        val complete = when {
+                            range != null -> range.isComplete(length)
+                            contentLength >= 0L -> length == contentLength
+                            else -> true
+                        }
+                        if (!complete || !plausiblePresetSize(length, preset.expectedSizeBytes)) {
                             val msg = "File tải về chưa đủ dung lượng (${partFile.length() / (1024 * 1024)} MB). Hãy thử tải tiếp."
                             _downloadState.value = LocalModelDownloadState.Error(preset.id, msg)
                             return@use Result.failure(IllegalStateException(msg))
@@ -342,10 +362,6 @@ class LocalModelManager internal constructor(context: Context) {
                         _downloadState.value = LocalModelDownloadState.Idle
                         Result.success(targetFile)
                     }
-                    if (attemptResult != null) {
-                        return@withLock attemptResult
-                    }
-                    if (!shouldRestartFromZero) break
                 } catch (e: CancellationException) {
                     _downloadState.value = LocalModelDownloadState.Idle
                     throw e
@@ -363,9 +379,7 @@ class LocalModelManager internal constructor(context: Context) {
                     activeCallRef.compareAndSet(call, null)
                 }
             }
-            val msg = "Không thể hoàn tất tải model ${preset.displayName}."
-            _downloadState.value = LocalModelDownloadState.Error(preset.id, msg)
-            Result.failure(IllegalStateException(msg))
+            result
         }
     }
 

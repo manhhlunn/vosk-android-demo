@@ -90,6 +90,7 @@ private class BoundedKeyMap<V>(private val maxEntries: Int = 64) {
 private data class HistoryItem(
     val original: String,
     val translated: String,
+    val requestId: Long,
     val isAiRefined: Boolean = false,
     val isSettled: Boolean = true
 )
@@ -488,17 +489,7 @@ class TranslationPipeline internal constructor(
                 directAiCurrentVi[item.key] = item.translated
                 val reason = "AI_REFINE:${item.engineTag}"
                 if (append) {
-                    if (
-                        replaceHistoryTranslation(
-                            original = item.sourceText,
-                            upgradedTranslation = item.translated,
-                            isAiRefined = item.engineTag != "GOOGLE_HTTP_FALLBACK",
-                            isSettled = true,
-                            reason = reason,
-                            matchKey = item.key,
-                            emit = false
-                        )
-                    ) {
+                    if (applyBatchItemToHistory(item)) {
                         historyUpdated = true
                         lastHistoryReason = reason
                     }
@@ -557,7 +548,22 @@ class TranslationPipeline internal constructor(
                 translateDraft(input.text, appendContext = true)
             }
             is TranslationInput.AudioFinal -> {
-                if (isStandaloneFillerOrConnector(input.text, lang)) return
+                if (isStandaloneFillerOrConnector(input.text, lang)) {
+                    val seq = synchronized(stateLock) {
+                        if (isClosed) return
+                        resetDraftLocked()
+                        // Chế độ phim giữ dòng đang đọc tới khi hết hạn, nhưng không dùng lại làm fallback.
+                        if (_subtitle.value.isDraft && !SettingsRepository.settings.value.movieMode) {
+                            emitHistorySnapshot(history, "FILTERED_FINAL", forceFinal = true)
+                        }
+                        scheduleSilenceAutoClear()
+                        audioDraftSeq.incrementAndGet()
+                    }
+                    scope.launch {
+                        if (!isClosed && seq == audioDraftSeq.get()) aiBatcher.updateActiveDraft(null, lang)
+                    }
+                    return
+                }
                 TranslationTraceLogger.logInput("AUDIO_FINAL", mode, lang, input.text)
                 translateFinal(input.text, appendContext = true)
             }
@@ -1084,7 +1090,11 @@ class TranslationPipeline internal constructor(
         synchronized(stateLock) {
             if (!isCurrent(req)) return
             if (http != null && quickMl != null && req.appendContext) {
-                replaceHistoryTranslation(req.text, http, reason = "FINAL_GOOGLE_HTTP")
+                // Mỗi lần nói có một số thứ tự riêng, kể cả các câu trùng khóa cache.
+                val index = history.indexOfFirst { it.requestId == req.audioDraftSeq }
+                if (index < 0 || history[index].isAiRefined) return
+                history[index] = history[index].copy(translated = http)
+                emitHistorySnapshot(history, reason = "FINAL_GOOGLE_HTTP")
             } else if (http != null || quickMl == null) {
                 publishFinal(req, translated, if (http != null) "FINAL_GOOGLE_HTTP" else "FINAL_DRAFT_FALLBACK")
             }
@@ -1139,7 +1149,7 @@ class TranslationPipeline internal constructor(
         val current = _subtitle.value
         if (audioFinalActive) scheduleSilenceAutoClear()
         val displayable = snapshot.filter { it.translated.isNotBlank() || !it.isSettled }
-        if (forceFinal || !current.isDraft) {
+        if (forceFinal || !current.isDraft || activeDraftTranslated.isBlank()) {
             val segments = displayable.map {
                 SubtitleDisplaySegment(
                     text = formatDisplayTranslation(it.translated),
@@ -1156,7 +1166,7 @@ class TranslationPipeline internal constructor(
                 ),
                 reason = reason
             )
-        } else if (activeDraftTranslated.isNotBlank()) {
+        } else {
             val draftOrig = activeDraftOriginal
             val draftTrans = formatDisplayTranslation(activeDraftTranslated)
             val maxKeep = (effectiveMaxHistorySentences() - 1).coerceAtLeast(1)
@@ -1180,37 +1190,20 @@ class TranslationPipeline internal constructor(
         }
     }
 
-    private fun replaceHistoryTranslation(
-        original: String,
-        upgradedTranslation: String,
-        isAiRefined: Boolean = false,
-        isSettled: Boolean? = null,
-        reason: String = "HISTORY_UPGRADE",
-        matchKey: String = AiDialogueBatcher.normalizeCacheKey(original),
-        emit: Boolean = true
-    ): Boolean {
-        val matchingIndices = history.indices.filter { idx ->
-            AiDialogueBatcher.normalizeCacheKey(history[idx].original) == matchKey
-        }
-        if (matchingIndices.isEmpty()) return false
-
-        val targetIndices = matchingIndices.filter { idx ->
+    // Batcher gộp các câu trùng khóa, chỉ áp dụng cho những câu còn đợi kết quả.
+    private fun applyBatchItemToHistory(item: AiDialogueBatcher.RefinedItem): Boolean {
+        var changed = false
+        for (idx in history.indices) {
             val existing = history[idx]
-            !existing.isSettled || (!existing.isAiRefined && isAiRefined)
-        }.ifEmpty { listOf(matchingIndices.last()) }
-
-        for (idx in targetIndices) {
-            val existing = history[idx]
-            val nextAi = isAiRefined || existing.isAiRefined
-            val nextSettled = isSettled ?: existing.isSettled || !willSentenceAwaitAi(existing.original, alreadyRefined = nextAi)
+            if (existing.isSettled || AiDialogueBatcher.normalizeCacheKey(existing.original) != item.key) continue
             history[idx] = existing.copy(
-                translated = upgradedTranslation,
-                isAiRefined = nextAi,
-                isSettled = nextSettled
+                translated = item.translated,
+                isAiRefined = item.engineTag != "GOOGLE_HTTP_FALLBACK",
+                isSettled = true
             )
+            changed = true
         }
-        if (emit) emitHistorySnapshot(history, reason)
-        return true
+        return changed
     }
 
     private fun publishFinal(req: FinalTranslationRequest, translated: String, reason: String) {
@@ -1219,7 +1212,7 @@ class TranslationPipeline internal constructor(
             draftTranslationId.incrementAndGet()
             val settled = translated.isNotBlank() && !willSentenceAwaitAi(req.text)
             if (req.appendContext) {
-                history.add(HistoryItem(req.text, translated, isSettled = settled))
+                history.add(HistoryItem(req.text, translated, requestId = req.audioDraftSeq, isSettled = settled))
                 while (history.size > effectiveMaxHistorySentences()) history.removeAt(0)
                 emitHistorySnapshot(history, reason, forceFinal = true)
             } else {

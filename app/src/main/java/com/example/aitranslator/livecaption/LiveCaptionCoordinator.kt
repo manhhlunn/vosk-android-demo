@@ -423,7 +423,7 @@ class LiveCaptionCoordinator internal constructor(
         }
 
         var updatedVisible = false
-        synchronized(historyStateLock) {
+        applyTranslationResults {
             if (gen != languageGeneration.get()) return
             for ((key, fallbackVi) in emergencyTranslations) {
                 liveCaptionLineCache.put(
@@ -466,7 +466,7 @@ class LiveCaptionCoordinator internal constructor(
         }
 
         var updatedVisible = false
-        synchronized(historyStateLock) {
+        applyTranslationResults {
             if (gen != languageGeneration.get()) return
             for (item in refinedItems) {
                 val cachedLine = refinedMap[item.key] ?: continue
@@ -547,6 +547,20 @@ class LiveCaptionCoordinator internal constructor(
         }
     }
 
+    // Công bố kết quả và gia hạn thời gian đọc trong cùng khóa với bộ đếm im lặng.
+    private inline fun applyTranslationResults(update: () -> Unit) {
+        synchronized(jobStateLock) {
+            val firstTranslation = synchronized(historyStateLock) {
+                val before = committedHistory
+                update()
+                before.indices.any { i ->
+                    before[i].translation.isNullOrBlank() && !committedHistory[i].translation.isNullOrBlank()
+                }
+            }
+            if (firstTranslation) scheduleAutoClear()
+        }
+    }
+
     private fun hydrateHistoryEntries(entries: List<RollingEntry>): List<RollingEntry> =
         entries.map { entry ->
             val cached = liveCaptionLineCache.get(entry.key)
@@ -613,39 +627,7 @@ class LiveCaptionCoordinator internal constructor(
         val b = captionData.bounds
         val text = captionData.text.trim()
         if (text.isEmpty()) return
-
-        synchronized(jobStateLock) {
-            liveCaptionAutoClearJob?.cancel()
-            liveCaptionAutoClearJob = scope.launch {
-                val selfJob = coroutineContext[Job]
-                delay(AUTO_CLEAR_DELAY_MS)
-                val stillCurrent = synchronized(jobStateLock) { liveCaptionAutoClearJob === selfJob }
-                if (!stillCurrent) return@launch
-                LiveCaptionLogger.logOverlayCleared("Im lặng không có phụ đề mới")
-                cancelTranslationJob()
-                translationPipeline.updateAiActiveDraft(null)
-                // Job vẫn được tham chiếu nên cancel() từ handleCaptionData/cancelAutoClearJob có hiệu lực.
-                ensureActive()
-                val stillCurrentAfterSuspend = synchronized(jobStateLock) { liveCaptionAutoClearJob === selfJob }
-                if (!stillCurrentAfterSuspend) return@launch
-                synchronized(jobStateLock) {
-                    lastDraftSourceLine = ""
-                    firstPendingDraftTimeMs = 0L
-                    if (liveCaptionAutoClearJob === selfJob) liveCaptionAutoClearJob = null
-                }
-                clearHistoryStateLockedAndBumpEpoch()
-                synchronized(overlayDisplayLock) {
-                    lastDisplayedSegments = emptyList()
-                    lastDisplayedHasDraft = false
-                    translationPipeline.updateDirectSubtitle(
-                        "",
-                        hasDraftLastLine = false,
-                        reason = "LIVE_CAPTION_HIDDEN",
-                        segments = emptyList()
-                    )
-                }
-            }
-        }
+        scheduleAutoClear()
 
         if (b.width() > 0 && b.height() > 0) {
             onUpdateOverlayBounds(b)
@@ -1055,6 +1037,40 @@ class LiveCaptionCoordinator internal constructor(
             LiveCaptionLogger.logTranslateFailed(line, e.message ?: "Exception")
             Log.w(TAG, "Dịch dòng lỗi: ${e.message}")
             false
+        }
+    }
+
+    private fun scheduleAutoClear() = synchronized(jobStateLock) {
+        liveCaptionAutoClearJob?.cancel()
+        liveCaptionAutoClearJob = scope.launch {
+            val selfJob = coroutineContext[Job]
+            delay(AUTO_CLEAR_DELAY_MS)
+            translationPipeline.updateAiActiveDraft(null)
+            ensureActive()
+            synchronized(jobStateLock) {
+                if (liveCaptionAutoClearJob !== selfJob) return@launch
+                liveCaptionAutoClearJob = null
+                cancelTranslationJob()
+                lastDraftSourceLine = ""
+                firstPendingDraftTimeMs = 0L
+                synchronized(historyStateLock) {
+                    historyEpoch.incrementAndGet()
+                    // Im lặng chỉ xóa câu đã hiển thị. Đóng Live Caption vẫn xóa toàn bộ.
+                    committedHistory = committedHistory.filter { !it.isSettled && it.translation.isNullOrBlank() }
+                    activeDraftLine = null
+                }
+                LiveCaptionLogger.logOverlayCleared("Im lặng không có phụ đề mới")
+                synchronized(overlayDisplayLock) {
+                    lastDisplayedSegments = emptyList()
+                    lastDisplayedHasDraft = false
+                    translationPipeline.updateDirectSubtitle(
+                        "",
+                        hasDraftLastLine = false,
+                        reason = "LIVE_CAPTION_HIDDEN",
+                        segments = emptyList()
+                    )
+                }
+            }
         }
     }
 

@@ -330,7 +330,8 @@ class AiDialogueBatcher(
         val cfg = batchConfigProvider()
         val hasImmediateItem = forceImmediate || pendingBatch.values.any { it.immediateFlush }
         val shouldFlushSoon = hasImmediateItem || isPendingThresholdReachedLocked(cfg)
-        val cooldownMs = cooldownRemainingMs()
+        // Chỉ chờ giới hạn ngắn. Khi hết quota lâu, vẫn gom lô để dịch dự phòng.
+        val cooldownMs = cooldownRemainingMs().takeIf { it <= LONG_RATE_LIMIT_THRESHOLD_MS } ?: 0L
         val waitMs = maxOf(
             if (shouldFlushSoon) cfg.fastBatchWaitMs else cfg.minBatchWaitMs,
             cooldownMs
@@ -424,7 +425,9 @@ class AiDialogueBatcher(
             val t0 = System.currentTimeMillis()
             val streamedIds = mutableSetOf<Int>()
             val streamingFn = refineBatchStreaming
-            val result = if (streamingFn != null) {
+            val result = if (cooldownRemainingMs() > LONG_RATE_LIMIT_THRESHOLD_MS) {
+                AiRefineResult.Skipped
+            } else if (streamingFn != null) {
                 streamingFn(contextSnapshot, targets) { id, aiVi, engineTag ->
                     val pair = batchSnapshot.getOrNull(id) ?: return@streamingFn
                     val (key, item) = pair

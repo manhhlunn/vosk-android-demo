@@ -8,6 +8,7 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
@@ -138,6 +139,34 @@ class GeminiLiveTranslateClientTest {
                 """{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AAAA"}}]}}}"""
             )
         )
+    }
+
+    @Test
+    fun `empty turnComplete following generationComplete does not replay or extend subtitles`() = runTest {
+        lateinit var socket: FakeSocket
+        val states = mutableListOf<String>()
+        val client = GeminiLiveTranslateClient(
+            scope = backgroundScope,
+            onSubtitleUpdate = { state, _ -> states.add(state.translatedText) },
+            socketFactory = { _, key, callbacks ->
+                socket = FakeSocket(key, callbacks)
+                callbacks.onOpen(socket)
+                socket
+            },
+            clockMs = { testScheduler.currentTime + 1_000L },
+            subtitleSilenceClearMs = 8_000L
+        )
+        client.start()
+        socket.callbacks.onMessage("""{"setupComplete":{}}""")
+        socket.callbacks.onMessage(
+            """{"serverContent":{"outputTranscription":{"text":"Xin chào."},"generationComplete":true}}"""
+        )
+        advanceTimeBy(7_000)
+        socket.callbacks.onMessage("""{"serverContent":{"turnComplete":true}}""")
+        assertEquals(listOf("Xin chào."), states)
+        advanceTimeBy(1_100)
+        assertEquals(listOf("Xin chào.", ""), states)
+        client.close()
     }
 
     @Test

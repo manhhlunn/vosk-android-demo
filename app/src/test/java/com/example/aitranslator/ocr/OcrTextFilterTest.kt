@@ -2,11 +2,99 @@ package com.example.aitranslator.ocr
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 class OcrTextFilterTest {
+
+    @Test
+    fun `small stable OCR correction emits exactly once`() {
+        val filter = OcrTextFilter()
+        val previous = "Meet me in room 101."
+        val next = "Meet me in room 102."
+        assertEquals(OcrFilterAction.Emit(previous), filter.onRecognized(previous, true))
+        assertEquals(OcrFilterAction.Ignore, filter.onRecognized(next, true))
+        assertEquals(OcrFilterAction.Emit(next), filter.onRecognized(next, true))
+        repeat(8) { assertEquals(OcrFilterAction.Ignore, filter.onRecognized(next, true)) }
+    }
+
+    @Test
+    fun `intervening original or blank frame cancels tentative OCR correction`() {
+        val filter = OcrTextFilter()
+        val original = "Wait for me here."
+        val changed = "Wait for me there."
+        filter.onRecognized(original, true)
+        for (frame in listOf(changed, original, changed, "", changed)) {
+            assertEquals(OcrFilterAction.Ignore, filter.onRecognized(frame, true))
+        }
+        assertEquals(OcrFilterAction.Emit(changed), filter.onRecognized(changed, true))
+    }
+
+    @Test
+    fun `pending static crop survives repeated busy retries and yields the newest frame`() {
+        val crop = ScreenCaptureManager.PendingCrop()
+        crop.replace(320, 100)
+        assertEquals(900L, crop.delayUntilReady(false, 100L))
+        crop.replace(640, 150)
+        for (elapsed in listOf(1_000L, 1_200L, 1_400L)) {
+            assertEquals(200L, crop.delayUntilReady(false, elapsed))
+        }
+        assertEquals(0L, crop.delayUntilReady(true, 1_600L))
+        assertEquals(640, crop.width)
+        assertEquals(150, crop.height)
+        crop.clear()
+        assertNull(crop.delayUntilReady(false, 1_800L))
+        assertNull(crop.delayUntilReady(true, 2_000L))
+    }
+
+    @Test
+    fun `switching regions cannot finish between checking and publishing an OCR result`() {
+        val region = OcrRegion()
+        val old = region.begin()
+        val callbackStarted = CountDownLatch(1)
+        val switchStarted = CountDownLatch(1)
+        val releaseCallback = CountDownLatch(1)
+        val workers = Executors.newFixedThreadPool(2)
+        try {
+            val delivery = workers.submit {
+                region.deliver(old, "Previous region", true) {
+                    callbackStarted.countDown()
+                    assertTrue(releaseCallback.await(5, TimeUnit.SECONDS))
+                    assertTrue(region.isCurrent(old))
+                }
+            }
+            assertTrue(callbackStarted.await(5, TimeUnit.SECONDS))
+            val switch = workers.submit<Long> {
+                switchStarted.countDown()
+                region.begin()
+            }
+            assertTrue(switchStarted.await(5, TimeUnit.SECONDS))
+            assertTrue(!switch.isDone)
+            releaseCallback.countDown()
+            delivery.get(5, TimeUnit.SECONDS)
+            assertTrue(region.isCurrent(switch.get(5, TimeUnit.SECONDS)))
+        } finally {
+            releaseCallback.countDown()
+            workers.shutdownNow()
+        }
+    }
+
+    @Test
+    fun `old region cannot publish text or blank frames or prime the new filter`() {
+        val region = OcrRegion()
+        val old = region.begin()
+        val current = region.begin()
+        val actions = mutableListOf<OcrFilterAction>()
+        region.deliver(old, "Same text", true) { actions.add(it) }
+        region.deliver(current, "Same text", true) { actions.add(it) }
+        repeat(2) { region.deliver(old, "", true) { actions.add(it) } }
+        assertEquals(listOf(OcrFilterAction.Emit("Same text")), actions)
+    }
 
     @Test
     fun `reset accepts identical text again and clears a previous line on a blank region`() {

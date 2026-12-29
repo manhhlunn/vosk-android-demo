@@ -13,6 +13,18 @@ import org.junit.Test
 class LocalLlmPromptingAndCatalogTest {
 
     @Test
+    fun `single target fallback cannot relabel explicitly indexed responses`() {
+        val targets = listOf(AiTargetItem(0, "どこに行く？", ""))
+        fun parse(text: String) = LocalLlmOutputParser.parse(text, targets, SourceLanguage.JAPANESE)
+        assertTrue(parse("[8] Bạn đi đâu?").isEmpty())
+        assertTrue(parse("[8]\nBạn đi đâu?").isEmpty())
+        assertTrue(parse("Bản dịch: [8] Bạn đi đâu?").isEmpty())
+        assertTrue(parse("Bản dịch:\n- [8] Bạn đi đâu?").isEmpty())
+        assertEquals(mapOf(0 to "Bạn đi đâu?"), parse("Bạn đi đâu?"))
+        assertEquals(mapOf(0 to "Bạn đi đâu?"), parse("[8] Sai rồi.\n[0] Bạn đi đâu?"))
+    }
+
+    @Test
     fun `LocalLlmModelCatalog exposes curated ungated litertlm presets and picks by RAM`() {
         val presets = LocalLlmModelCatalog.presets
         assertEquals(

@@ -99,7 +99,7 @@ object LocalLlmPromptBuilder {
 object LocalLlmOutputParser {
     private val THINK_CLOSED_REGEX = Regex("(?is)<think>.*?</think>")
     private val THINK_UNCLOSED_REGEX = Regex("(?is)<think>.*$")
-    private val INDEXED_LINE_REGEX = Regex("^\\s*(?:[-*•]\\s*)?\\[(\\d+)]\\s*(.+)$")
+    private val INDEXED_LINE_REGEX = Regex("^\\s*(?:[-*•]\\s*)?\\[(\\d+)]\\s*(.*)$")
     private val LABEL_PREFIX_REGEX = Regex(
         "^(?i)(?:bản\\s*dịch|vietnamese|translation|output|dịch)\\s*[:\\-–>]\\s*"
     )
@@ -132,9 +132,11 @@ object LocalLlmOutputParser {
             }
         }
 
+        // Chỉ dùng fallback cho phản hồi không đánh số. ID lạ không thuộc câu đang dịch.
         if (out.isEmpty() && targets.size == 1) {
             val single = targets[0]
             val nonBlankLines = cleaned.lines().map { it.trim() }.filter { it.isNotEmpty() }
+            if (nonBlankLines.any { INDEXED_LINE_REGEX.matches(it.replace(LABEL_PREFIX_REGEX, "")) }) return emptyMap()
             for (idx in nonBlankLines.indices) {
                 val line = nonBlankLines[idx]
                 val hasNextLine = idx < nonBlankLines.lastIndex

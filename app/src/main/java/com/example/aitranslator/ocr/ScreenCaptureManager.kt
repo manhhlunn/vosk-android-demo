@@ -80,6 +80,30 @@ class ScreenCaptureManager(
         }
     }
 
+    // Chỉ giữ vùng mới nhất trong bộ đệm dùng lại. Mọi thao tác đều nằm trong bitmapLock.
+    internal class PendingCrop {
+        var width = 0
+            private set
+        var height = 0
+            private set
+        val hasFrame get() = width > 0 && height > 0
+
+        fun replace(width: Int, height: Int) {
+            this.width = width
+            this.height = height
+        }
+
+        fun clear() = replace(0, 0)
+
+        // null khi không cần hẹn lại, 0 khi có thể giao khung ngay.
+        fun delayUntilReady(canAccept: Boolean, elapsedMs: Long): Long? {
+            if (!hasFrame) return null
+            if (!canAccept) return maxOf(FRAME_INTERVAL_MS - elapsedMs, BUSY_RETRY_DELAY_MS)
+            if (elapsedMs < FRAME_INTERVAL_MS) return maxOf(FRAME_INTERVAL_MS - elapsedMs, MIN_RETRY_DELAY_MS)
+            return 0L
+        }
+    }
+
     private val bitmapLock = Any()
     private val captureLock = Any()
 
@@ -102,11 +126,7 @@ class ScreenCaptureManager(
     private var hasDispatchedFrame = false
     private var reusableCropBytes: ByteArray? = null
     private var pendingCropBytes: ByteArray? = null
-    private var pendingCropWidth: Int = 0
-    private var pendingCropHeight: Int = 0
-    private var pendingCropByteCount: Int = 0
-    private var hasPendingFrame: Boolean = false
-    private var pendingBusyRetried: Boolean = false
+    private val pendingCrop = PendingCrop()
 
     @Volatile
     private var cropRectProviderRef: (() -> Rect?)? = null
@@ -166,58 +186,28 @@ class ScreenCaptureManager(
         }
     }
 
-    private fun clearPendingFrameLocked() {
-        hasPendingFrame = false
-        pendingBusyRetried = false
-        pendingCropWidth = 0
-        pendingCropHeight = 0
-        pendingCropByteCount = 0
-    }
-
     private fun dispatchPendingFrameIfReady() {
         if (isStopped || isPaused) return
         val onFrame = onCroppedFrameAvailableRef ?: return
         val handler = captureHandler ?: return
 
         val canAccept = canAcceptFrameRef?.invoke() ?: false
-        if (!canAccept) {
-            val shouldReschedule = synchronized(bitmapLock) {
-                if (!hasPendingFrame || isStopped) {
-                    false
-                } else if (!pendingBusyRetried) {
-                    pendingBusyRetried = true
-                    true
-                } else {
-                    clearPendingFrameLocked()
-                    false
-                }
-            }
-            if (shouldReschedule) {
-                handler.removeCallbacks(pendingRetryRunnable)
-                handler.postDelayed(pendingRetryRunnable, BUSY_RETRY_DELAY_MS)
-            }
-            return
-        }
-
         val now = SystemClock.elapsedRealtime()
         val elapsed = if (hasDispatchedFrame) (now - lastTime).coerceAtLeast(0L) else FRAME_INTERVAL_MS
-        if (elapsed < FRAME_INTERVAL_MS) {
-            val stillPending = synchronized(bitmapLock) { hasPendingFrame && !isStopped }
-            if (stillPending) {
-                val delayMs = maxOf(FRAME_INTERVAL_MS - elapsed, MIN_RETRY_DELAY_MS)
-                handler.removeCallbacks(pendingRetryRunnable)
-                handler.postDelayed(pendingRetryRunnable, delayMs)
-            }
-            return
-        }
 
         val cropped: Bitmap? = synchronized(bitmapLock) {
-            if (isStopped || !hasPendingFrame) return@synchronized null
+            if (isStopped || isPaused || onFrame !== onCroppedFrameAvailableRef) return
+            val delayMs = pendingCrop.delayUntilReady(canAccept, elapsed) ?: return
+            if (delayMs > 0L) {
+                handler.removeCallbacks(pendingRetryRunnable)
+                handler.postDelayed(pendingRetryRunnable, delayMs)
+                return
+            }
             val bytes = pendingCropBytes ?: return@synchronized null
-            val width = pendingCropWidth
-            val height = pendingCropHeight
-            val byteCount = pendingCropByteCount
-            clearPendingFrameLocked()
+            val width = pendingCrop.width
+            val height = pendingCrop.height
+            val byteCount = width * height * RGBA_BYTES_PER_PIXEL
+            pendingCrop.clear()
             if (width <= 0 || height <= 0 || byteCount <= 0 || bytes.size < byteCount) {
                 null
             } else {
@@ -237,7 +227,7 @@ class ScreenCaptureManager(
     fun setPaused(paused: Boolean) {
         isPaused = paused
         if (!paused && !isStopped) {
-            val hasPending = synchronized(bitmapLock) { hasPendingFrame }
+            val hasPending = synchronized(bitmapLock) { pendingCrop.hasFrame }
             if (hasPending) {
                 captureHandler?.let { handler ->
                     handler.removeCallbacks(pendingRetryRunnable)
@@ -282,7 +272,7 @@ class ScreenCaptureManager(
                 synchronized(bitmapLock) {
                     reusableCropBytes = null
                     pendingCropBytes = null
-                    clearPendingFrameLocked()
+                    pendingCrop.clear()
                 }
                 closeReaderSafelyOnHandler(oldReader, handler)
             } catch (e: Exception) {
@@ -321,7 +311,7 @@ class ScreenCaptureManager(
                 hasDispatchedFrame = false
                 captureHandler?.removeCallbacks(pendingRetryRunnable)
                 synchronized(bitmapLock) {
-                    clearPendingFrameLocked()
+                    pendingCrop.clear()
                 }
                 return
             }
@@ -416,8 +406,8 @@ class ScreenCaptureManager(
                 // Quét tối đa 1 FPS (1000ms) để tiết kiệm pin & CPU; nếu bị throttle hoặc ML Kit đang bận,
                 // giữ lại vùng cắt mới nhất để xử lý bù khi hết throttle/hết bận (tránh mất chữ trên màn hình tĩnh).
                 if (elapsed < FRAME_INTERVAL_MS || !canAccept) {
-                    val savedPending = synchronized(bitmapLock) {
-                        if (isStopped) return@synchronized false
+                    val retryDelay = synchronized(bitmapLock) {
+                        if (isStopped || isPaused || onFrame !== onCroppedFrameAvailableRef) return@synchronized null
                         val neededBytes = safeWidth * safeHeight * RGBA_BYTES_PER_PIXEL
                         var pendingBytes = pendingCropBytes
                         if (pendingBytes == null || pendingBytes.size < neededBytes) {
@@ -436,28 +426,21 @@ class ScreenCaptureManager(
                             cropBottom = safeBottom,
                             outBytes = pendingBytes
                         )
-                        if (copied) {
-                            pendingCropWidth = safeWidth
-                            pendingCropHeight = safeHeight
-                            pendingCropByteCount = neededBytes
-                            hasPendingFrame = true
-                            pendingBusyRetried = false
-                        }
-                        copied
+                        if (!copied) return@synchronized null
+                        pendingCrop.replace(safeWidth, safeHeight)
+                        pendingCrop.delayUntilReady(canAccept, elapsed)
                     }
-                    if (savedPending) {
-                        val remainingMs = (FRAME_INTERVAL_MS - elapsed).coerceAtLeast(0L)
-                        val minDelay = if (!canAccept) BUSY_RETRY_DELAY_MS else MIN_RETRY_DELAY_MS
+                    if (retryDelay != null) {
                         handler.removeCallbacks(pendingRetryRunnable)
-                        handler.postDelayed(pendingRetryRunnable, maxOf(remainingMs, minDelay))
+                        handler.postDelayed(pendingRetryRunnable, retryDelay)
                     }
                     return@setOnImageAvailableListener
                 }
 
                 // Copy duy nhất vùng cắt (giảm ~85-95% RAM & băng thông so với Bitmap toàn màn hình)
                 val cropped: Bitmap? = synchronized(bitmapLock) {
-                    if (isStopped) return@synchronized null
-                    clearPendingFrameLocked()
+                    if (isStopped || isPaused || onFrame !== onCroppedFrameAvailableRef) return@synchronized null
+                    pendingCrop.clear()
                     val neededBytes = safeWidth * safeHeight * RGBA_BYTES_PER_PIXEL
                     var cropBytes = reusableCropBytes
                     if (cropBytes == null || cropBytes.size < neededBytes) {
@@ -546,7 +529,7 @@ class ScreenCaptureManager(
             synchronized(bitmapLock) {
                 reusableCropBytes = null
                 pendingCropBytes = null
-                clearPendingFrameLocked()
+                pendingCrop.clear()
             }
 
             if (readerToClose != null) {
